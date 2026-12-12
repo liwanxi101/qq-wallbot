@@ -1,15 +1,71 @@
-"""QQ 校园墙投稿服务：NapCat / OneBot v11、FastAPI 与 QQ 空间。
+"""QQ 校园墙机器人 —— OneBot v11 适配器（SnowCat 雪猫 / NapCat，反向 WebSocket）+ FastAPI。
 
-主要模块：Settings 统一读取环境变量，SubmissionManager 收集私聊投稿并执行
-限额、审核与发布，Database 持久化审核结果和空间 tid，QZonePublisher
-完成图片上传和说说发布，ConnectionManager 路由 OneBot 事件与回执。
+适配器说明
+----------
+NapCat 已停止维护并删库，本分支改用 SnowCat（NapCat 的开源分支，协议完全一致）。
+两侧都是 OneBot v11：事件报文、动作名、字段都没变，所以本文件不需要区分适配器；
+唯一的差别是「文件发送」—— SnowCat 通常跑在 Docker 里，看不到宿主机路径，
+所以 `upload_private_file` 一律用 base64:// 传字节（见 ConnectionManager.send_private_file）。
 
-安全约束：审核失败不发布；公开图片须纳入审核；管理员命令按角色
-再次鉴权；仅在部署者显式配置时读取背景与徽标图片，默认纯色渲染。
-匿名仅影响公开截图，不删除数据库内的投稿身份。
+功能主线
+--------
+1. 每个 QQ 用户（私聊）独立维护一份投稿会话：第一条消息开启本次投稿。
+2. 同一用户连续 N 秒（默认 60 秒 = 1 分钟）没有新消息 → **立刻开始渲染**并结束本次投稿。
+   不再攒稿、不再「到固定时间统一放送」（原来的定时放送队列已整体删除）。
+3. 投稿只包含「本次会话窗口内」的消息，不含该用户的历史消息。
+4. 收集时先过滤推广类消息（`PROMO_KEYWORDS` 关键词）与系统消息（加好友验证语）。
+   注意：这一层**只看文字**，图片里的二维码/群号拦不住（见 DEC-4）。
+5. 会话内出现匿名关键词 → 截图不绘制昵称与头像，只保留消息内容。
+6. 将本次投稿的文本 + 图片渲染成一张长截图：**用背景时整张图保持背景图自己的比例**
+   （默认 4:3 → 720×540；正文放得下就留白给照片），放不下就整页纯白、高度随内容；
+   左上角头像右边两行文字直接写在背景上（昵称 + 管理员徽标 / 投稿人 QQ，不垫白底，
+   颜色按底图亮度自动切换深浅），发言气泡固定占整图宽度的 3/5、高度随文字伸缩；
+   「投稿时间 · 编号」直接写在画面下部。
+7. 用户发送的普通图片额外单独下载，作为说说的后续配图；表情（含以 image 段到达的
+   动画表情/表情包）只出现在截图里、不单独发布 —— **但仍然会被送审**。
+8. 文字与图片一起送 DeepSeek 审核，只盯四类硬红线：血腥 / 暴力 / 恐怖 / 色情
+   （另加明确的违法交易与恶意曝光隐私）；服务异常或返回格式错误时一律不放行。
+9. 发布到机器人账号的 QQ 空间：只借用 qzone-sdk 的认证与 HTTP 传输，
+   图片上传与 richval 由本文件自己组装（SDK 自带的图片发布字段序会被空间拒收，见 ERR-010）。
+10. 发布成功 → 回复「投稿已发布」并记下 tid（日后可按编号删除）；审核不通过 → 回复具体原因。
+11. post_type == "request" 且 request_type == "friend" → 自动同意好友请求，并回一条使用说明。
+12. 每次**渲染出来**的投稿都会在服务器上单独存档：
+    `<DATA_DIR>/archive/<编号>_<投稿人QQ>/` 里有合并截图、原图，以及一份
+    「审核操作日志.txt」（记录管理员/审核员的每一次操作、QQ、时间、理由与结果）。
+13. 每人每日最多 `DAILY_MESSAGE_LIMIT` 条（默认 9 条，按 DISPLAY_TIMEZONE 的自然日，
+    每日 0 点自动重置）。管理员可以重置某个用户或全体用户的当日额度。
+14. 白名单 QQ 发「/命令」时该消息不进投稿流水线，而是操作本服务：
+    管理员（`ADMIN_WHITELIST`）= 全部管理命令（急停/恢复/状态/删帖/封禁/解封/查作者/
+    拉黑用户/重置每日额度/调取审核操作日志/按日期清理旧说说），且不受每日条数限制；
+    审核员（`REVIEWER_WHITELIST`）= 只有删帖、封禁、解封、帮助，
+    且删帖与封禁**必须在命令里附上理由**，没有理由一律拒绝执行；
+    所有者（`OWNER_QQ`）= 管理员全部权限 + 设置/撤职管理员与审核员。
+    命令一律按角色二次鉴权（见 admin_actions），不是「进了名单就什么都能干」。
+15. 换服务器迁移：把 `PURGE_BEFORE` 设成一个日期（如 `2026-10-31`），
+    启动时会**在后台**把这个日期之前已发布到空间的投稿逐条删掉（每次删一条、间隔 0.5 秒，
+    结果写进全局审核操作日志），删完不会自动改回配置，记得删掉这行以免下次重启又扫一遍。
+    注意：QQ 空间没有「列出全部说说」的接口，这里只能删**本服务发布并记下 tid** 的投稿，
+    手工在空间里发的说说、以及数据库里没有 tid 的记录删不到。
 
-独立开源副本不包含原部署者身份、用户数据、校园素材或第三方表情表。
-运行前应配置 .env 并阅读 docs/TECHNICAL_MANUAL.md。
+@decision DEC-1 单文件 main.py：需求明确要求 main.py 单文件交付，
+因此以「分节 + 类」的方式组织，不做包拆分；每节职责单一、边界清晰。
+
+@decision DEC-2 头像地址走配置模板：NapCat 的 get_stranger_info 不返回头像 URL
+（见 https://github.com/NapNeko/NapCatQQ/issues/921 的实测返回），
+因此头像地址由 AVATAR_URL_TEMPLATE 配置提供，默认使用腾讯 qlogo 直链，
+下载失败或无昵称时降级为「昵称首字占位头像」，绝不因头像失败阻断投稿。
+
+@decision DEC-3 WS 采用「单读取循环 + echo 关联」：OneBot v11 通过 echo 字段关联
+动作响应，因此由唯一的接收循环分发响应/事件，避免多读取者争抢同一个 socket。
+
+@decision DEC-4 广告只靠关键词层，不进模型红线：
+推广拦截只有 PROMO_KEYWORDS 一层 —— 纯文字子串匹配，命中即整条事件丢弃
+（不建会话、不送审、不占限流配额）。模型侧**明确不判广告**：「广告营销」原本在拒绝项里，
+2026-10-06 按用户要求放宽风控时删掉了，并在提示词里写明「不要因为像是广告就拒绝」。
+代价：**图片里的二维码 / 群号 / 微信号拦不住**（图片送进模型也只看那四类红线）。
+兜底：投稿截图底部有编号，管理员可用 /拉黑并删除 <编号> 清掉并拉黑作者。
+正因如此，对外文案（好友使用说明、空间置顶协议）一律写「会被拒绝或删除」，
+**不承诺「系统一定会拦下来」**。
 """
 
 from __future__ import annotations
@@ -17,6 +73,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import contextvars
 import glob
 import hashlib
 import io
@@ -49,8 +106,15 @@ try:  # qzone-sdk 是发布环节的可选重依赖：缺失时给出明确报�
         from qzone_sdk.constants import URLS as _QZONE_URLS  # type: ignore[import-not-found]
     except Exception:  # pragma: no cover - 只在 SDK 换了模块布局时走到
         _QZONE_URLS = {}
+
+    try:  # NeroNet 认证模式要自己拼 AuthInfo：老版本 SDK 没有这两个入口时自动降级
+        from qzone_sdk.auth.base import auth_from_cookies
+        from qzone_sdk.errors import QZoneAuthError
+    except Exception:  # pragma: no cover
+        auth_from_cookies = QZoneAuthError = None  # type: ignore[assignment]
 except ImportError:  # pragma: no cover - 依赖缺失路径由 QZonePublisher 显式报错覆盖
     ManualCookieProvider = NapCatAuthProvider = QZoneClient = QZoneConfig = None  # type: ignore[assignment]
+    auth_from_cookies = QZoneAuthError = None  # type: ignore[assignment]
     _QZONE_URLS = {}
 
 from dotenv import load_dotenv
@@ -132,8 +196,7 @@ def _load_env() -> bool:
     global _ENV_AT_START
     global _ENV_FILE_OVERRIDES
 
-    # 只读取当前项目目录的 .env，不继承父目录旧项目的账号或密钥。
-    _ENV_FILE_PATH = _find_env_file(start=Path(__file__).resolve().parent, limit=1)
+    _ENV_FILE_PATH = _find_env_file()
     _ENV_AT_START = dict(os.environ)
     if _ENV_FILE_PATH is None:
         return False
@@ -206,6 +269,7 @@ def _env_bool(name: str, default: bool) -> bool:
 
 
 def _env_float(name: str, default: float) -> float:
+    """读取浮点型环境变量；没设置或解析失败时返回 default。"""
     raw = os.getenv(name)
     if raw is None or raw.strip() == "":
         return default
@@ -217,6 +281,7 @@ def _env_float(name: str, default: float) -> float:
 
 
 def _env_int(name: str, default: int) -> int:
+    """读取整型环境变量；没设置或解析失败时返回 default。"""
     raw = os.getenv(name)
     if raw is None or raw.strip() == "":
         return default
@@ -355,9 +420,17 @@ class Settings:
     """运行期配置。全部可通过环境变量覆盖，便于容器化部署。"""
 
     # --- 服务 ---
-    host: str = "127.0.0.1"
+    host: str = "0.0.0.0"
     port: int = 8080
     ws_path: str = "/onebot/v11/ws"
+    # 反向 WS 的保活参数（传给 uvicorn，单位秒）。
+    # uvicorn 默认每 20 秒发一次 ping、20 秒收不到 pong 就断开 —— 适配器那边
+    # （SnowCat / NapCat）如果正好在忙（登录、传大图、渲染），来不及回 pong，
+    # 连接就会被判死，然后客户端按自己的 reconnectInterval（默认 30 秒）重连。
+    # 表现就是「隔一阵日志里冒一次连接意外关闭」。
+    # 放宽到 60/60 基本消除误判；设成 0 表示不让 uvicorn 主动发 ping（完全不判死）。
+    ws_ping_interval: float = 60.0
+    ws_ping_timeout: float = 60.0
 
     # --- 防刷屏（每日额度，0 点重置）---
     # 每个用户**每个自然日**最多被「收录」多少条消息；0 = 不限制。
@@ -371,6 +444,16 @@ class Settings:
     # --- 投稿会话 ---
     # 最后一条消息之后 idle_timeout_seconds 秒没有新消息 → 立刻开始渲染并结束本次投稿
     idle_timeout_seconds: float = 60.0  # 默认 1 分钟（需求：最后一条消息发送一分钟后开始渲染）
+    # --- 同时处理的投稿数上限（内存保护）---
+    # 为什么需要：一台投稿要同时压着「解码后的位图 + 转码副本 + 截图 + 送审用的 Base64」，
+    # 单张 3000 万像素的照片解码成 RGBA 就约 120MB。4GB 内存的小服务器上，
+    # 只要有两三篇带图投稿**同时**走「渲染→审核」，峰值就会叠加到 OOM。
+    # 所以并发闸门限制的是「同时在跑渲染/审核/发布的投稿数」：超出的投稿按到达顺序排队，
+    # 拿到名额后才开始渲染 —— 排队等待的时间计入用户感受到的延迟，但不会丢投稿。
+    max_concurrent_submissions: int = 2
+    # 排队等待超过这个秒数还没轮到 → 告知用户「前面还有几篇、稍后自动继续」。
+    # 只影响提示，不影响排队本身（不会因为等太久就把投稿丢掉）。
+    queue_notice_seconds: float = 30.0
     data_dir: str = "data"               # 截图 / 原图 / 存档落盘目录
     db_path: str = "data/campus_wall.db"
     screenshot_width: int = 720
@@ -421,7 +504,7 @@ class Settings:
     max_image_pixels: int = 30_000_000
 
     # --- 空间发布 ---
-    qzone_auth_mode: str = "napcat"      # napcat | cookie
+    qzone_auth_mode: str = "napcat"      # napcat | neronet | cookie
     qzone_ws_url: str = "ws://localhost:3001"
     qzone_cookie: str = ""
     qzone_uin: str = ""
@@ -452,11 +535,16 @@ class Settings:
     draw_avatar: bool = True
 
     # --- 表情 ---
-    # 腾讯表情 CDN 的编号与消息内 QSid 不同；仅使用 FACE_MAP_PATH 显式映射。
-    # 未配置有效映射时回退为文字占位，避免猜测后显示成错误表情。
+    # 腾讯表情 CDN（**默认开启**，建议保持）：它的编号（EMCode）与机器人收到的 id（QSid）
+    # **不相等**，代码按 NapCat 官方 face_config.json 的 329 条对照表换算后再填进 {id}
+    # （0–484 全覆盖，含「菜汪」这类超级表情：317 → e10317）。
+    # 官方表里没有、且 ≥262 的 id 才按实测规律 +10000 猜一次；猜不到就退回文字占位。
+    # 直接拿 QSid 去取会显示出错的表情（e264 是一只戴围巾的企鹅，不是捂脸）。
     face_cdn_url_template: str = "https://qzonestyle.gtimg.cn/qzone/em/e{id}.gif"
-    # 可选备用表情图源；仅在缺少映射时使用，必须由部署者核对编号规则。
-    # 留空则不请求未经映射的表情图片。
+    # 第三方经典表情图源（可选）：编号就是 QSid 原值，**只作为官方表查不到时的兜底**。
+    # 它的编号体系与 QSid 并不总是一致，所以绝不能拿它覆盖官方表算出来的图源。
+    # 留空 = 只用腾讯 CDN（推荐）。
+    #   https://unpkg.com/qqface@0.1.2/img/{id}.png
     face_image_url_template: str = ""
     # 「动画表情 / 表情包」的识别关键词：图片段的 summary（或文件名）命中即视为表情 ——
     # 只出现在合并截图里，**不单独发布为说说原图**。
@@ -479,8 +567,11 @@ class Settings:
         "腾讯游戏", "腾讯新闻", "腾讯视频", "游戏福利", "点击领取",
         "扫码进群", "加群领", "推广", "广告合作",
     )
+    # 匿名关键词：命中即隐去昵称与头像。
+    # 注意别放「匿」这种单字 —— 「匿名的」「匿了」之外，还有「逃亡匿迹」「藏匿」等
+    # 完全无关的用法，误伤率太高；「匿名」两字已经覆盖绝大多数真实意图。
     anonymous_keywords: tuple[str, ...] = (
-        "匿名", "不要暴露我", "别暴露我", "打码", "打个码", "隐藏我", "不显示昵称", "匿了","匿"
+        "匿名", "不要暴露我", "别暴露我", "打码", "打个码", "隐藏我", "不显示昵称", "匿了"
     )
 
     # --- 好友请求 ---
@@ -515,27 +606,70 @@ class Settings:
     # 名单可以在运行时用`/设置管理员`、`/设置审核员`等命令增删（落盘在 <DATA_DIR>/roles.json）。
     admin_whitelist: tuple[str, ...] = ()
     reviewer_whitelist: tuple[str, ...] = ()
-    # 所有者 QQ：只有他们能设置/撤职管理员与审核员（由部署者在 .env 指定）。
+    # 所有者 QQ：只有他们能设置/撤职管理员与审核员。留空则谁都不是所有者，
+    # 部署时务必在 .env 里设 OWNER_QQ。
     # 所有者本身永远是管理员（不能被撤职），避免出现「把所有人撤光，再也改不回来」。
     owner_whitelist: tuple[str, ...] = ()
     # 命令前缀：消息必须以此开头才算命令 —— 白名单的人发普通投稿（不带前缀）仍正常收稿。
     command_prefix: str = "/"
 
+    # --- 管理群（管理员/审核员一起用的群）---
+    # 把校园墙账号拉进这个群以后：
+    #   * 群里 @校园墙 + 命令，等价于私聊发命令（权限照旧按各自角色判定）；
+    #   * 举报/反馈、疑似心理危机的保密提示会推送到这个群。
+    # 填群号；留空 = 不启用群功能（命令仍只能在私聊里发）。
+    staff_group_id: int = 0
+    # 群里 @ 机器人 时是否必须带命令前缀。默认 False：群里 @ 一下 + 命令名就行
+    # （「@校园墙 状态」），不用再打 `/`，对手机上操作更友好。
+    group_require_prefix: bool = False
+
+    # --- 撤回 ---
+    # 「撤回」命令只对发布后这么多小时内的投稿生效；超过就走「删稿」。
+    # 为什么单列一条：撤回是「发错了、马上收回」，删稿是「内容有问题」，
+    # 两者在日志里要能区分开。
+    recall_window_hours: float = 24.0
+
+    # --- 每日自动备份 ---
+    # SQLite 单文件，一次写坏就全没了。每天凌晨把库备份成一份独立文件并滚动保留。
+    backup_enabled: bool = True
+    backup_hour: int = 3                 # 每天几点（DISPLAY_TIMEZONE 的小时）做备份
+    backup_keep: int = 14                # 保留最近多少份
+    backup_dir: str = ""                 # 留空 = <DATA_DIR>/backup
+    # 退出时等待「正在渲染/发布」的投稿收尾的最长秒数（超时则强制取消）
+    shutdown_timeout_seconds: float = 20.0
+
+    # --- 心理危机（自伤/自杀倾向）---
+    # 判定以**审核模型**为准（提示词第 ⑭ 条）：模型看得懂语境，「想死你了」「笑死了」
+    # 这类不会被误判，也不用维护一份越来越长的关键词表。
+    # 下面这张表只在「审核服务不可用」时兜底 —— 那种情况下模型给不出答案，
+    # 宁可多发一条关怀，也不能让疑似求助的投稿石沉大海。
+    crisis_keywords: tuple[str, ...] = (
+        "自杀", "自尽", "轻生", "不想活", "活不下去", "想死", "想去死", "死了算了",
+        "跳楼", "跳河", "割腕", "上吊", "安眠药", "烧炭", "结束生命", "了结自己",
+        "自残", "伤害自己", "割自己", "不想活下去了", "没有活下去的意义",
+    )
+    # 危机投稿的保密上报对象（所有者 QQ）；只发私聊，不发管理群
+    crisis_owner_qq: tuple[str, ...] = ()
+
     # --- 管理员投稿标记 ---
     # 需求：管理员的投稿要在截图里带上标记，让一般读者一眼看出这是管理员发布的内容。
-    # 不附带默认徽标文件，避免发布时泄露组织标识。
-    # 如需自定义徽标，设置本地路径；留空即不绘制。
+    # 标记图默认用**内嵌**的那张（见 _ADMIN_BADGE_PNG_BASE64，深蓝底「管理员」徽标）；
+    # 想换图就把图片放到服务器上，再把路径填到这里。留空 = 用内嵌图。
     admin_badge_path: str = ""
     # 关掉就完全不画标记（例如：不希望匿名投稿暴露「这是管理员发的」时）。
-    admin_badge_enabled: bool = False
+    admin_badge_enabled: bool = True
 
     # --- 投稿截图背景 ---
-    # 截图默认纯色背景；仅显式配置本地素材时才使用背景图片。
-    # 留空表示纯色背景；不附带任何校园照片。
+    # 截图整张图铺的背景照片（默认用内嵌的那张虚化走廊照，见 _CHAT_BACKGROUND_JPG_BASE64）。
+    # 想换就把图片放到服务器上，把路径填到这里；留空 = 用内嵌图。
     # 读不到 / 解码失败会退回纯白底，绝不会因为换背景让投稿发不出去。
-    # 启用自定义背景时，截图保持背景图自己的宽高比；
+    # 用背景时整张图保持**背景图自己的宽高比**（默认那张是 4:3 → 720×540）；
     # 正文放不下这个比例就改用纯白底，高度随内容增长（见 load_chat_background）。
     chat_background_path: str = ""
+    # 竖版背景照片：横版背景放不下长内容时改用它（见 load_chat_background）。
+    # 留空 = 用内嵌的那张竖版照片（_CHAT_BACKGROUND_PORTRAIT_JPG_BASE64）。
+    # 竖版按宽度等比缩放（720 宽 → 1080 高），内容再长就用顶部裁切，绝不拉伸变形。
+    chat_background_portrait_path: str = ""
 
     # --- 截图字体 ---
     # 中文字体文件路径；留空 = 按 _FONT_CANDIDATES 的顺序自动找（Linux 首选
@@ -585,7 +719,15 @@ class Settings:
             host=_env_str("HOST", cls.host),
             port=_env_int("PORT", cls.port),
             ws_path=_env_str("WS_PATH", cls.ws_path),
+            ws_ping_interval=_env_float("WS_PING_INTERVAL", cls.ws_ping_interval),
+            ws_ping_timeout=_env_float("WS_PING_TIMEOUT", cls.ws_ping_timeout),
             idle_timeout_seconds=_env_float("IDLE_TIMEOUT_SECONDS", cls.idle_timeout_seconds),
+            max_concurrent_submissions=_env_int(
+                "MAX_CONCURRENT_SUBMISSIONS", cls.max_concurrent_submissions
+            ),
+            queue_notice_seconds=_env_float(
+                "QUEUE_NOTICE_SECONDS", cls.queue_notice_seconds
+            ),
             daily_message_limit=_env_int("DAILY_MESSAGE_LIMIT", cls.daily_message_limit),
             rate_limit_notice_cooldown_seconds=_env_float(
                 "RATE_LIMIT_NOTICE_COOLDOWN_SECONDS", cls.rate_limit_notice_cooldown_seconds
@@ -647,8 +789,23 @@ class Settings:
             chat_background_path=_env_str(
                 "CHAT_BACKGROUND_PATH", cls.chat_background_path
             ),
+            chat_background_portrait_path=_env_str(
+                "CHAT_BACKGROUND_PORTRAIT_PATH", cls.chat_background_portrait_path
+            ),
             font_path=_env_str("FONT_PATH", cls.font_path),
             purge_before=_env_str("PURGE_BEFORE", cls.purge_before),
+            staff_group_id=_env_int("STAFF_GROUP_ID", cls.staff_group_id),
+            group_require_prefix=_env_bool("GROUP_REQUIRE_PREFIX", cls.group_require_prefix),
+            recall_window_hours=_env_float("RECALL_WINDOW_HOURS", cls.recall_window_hours),
+            backup_enabled=_env_bool("BACKUP_ENABLED", cls.backup_enabled),
+            backup_hour=_env_int("BACKUP_HOUR", cls.backup_hour),
+            backup_keep=_env_int("BACKUP_KEEP", cls.backup_keep),
+            backup_dir=_env_str("BACKUP_DIR", cls.backup_dir),
+            shutdown_timeout_seconds=_env_float(
+                "SHUTDOWN_TIMEOUT_SECONDS", cls.shutdown_timeout_seconds
+            ),
+            crisis_keywords=_env_list("CRISIS_KEYWORDS", cls.crisis_keywords),
+            crisis_owner_qq=_env_list("CRISIS_OWNER_QQ", cls.crisis_owner_qq),
             admin_badge_path=_env_str(
                 "ADMIN_BADGE_PATH", _env_str("SUPER_ADMIN_BADGE_PATH", cls.admin_badge_path)
             ),
@@ -757,7 +914,7 @@ class SubmissionSession:
         return [msg for msg in self.image_segments() if not msg.is_sticker]
 
     def face_segments(self) -> list[CollectedMessage]:
-        """仅返回被识别为表情的图片段，不计入照片发布列表。"""
+        """本次投稿里的 QQ 表情（只画进截图，不单独发到空间）。"""
         return [msg for msg in self.messages if msg.kind == "face"]
 
 
@@ -797,7 +954,7 @@ def wants_anonymous(text: str, keywords: Iterable[str]) -> bool:
 #          ③ 该动作在这个角色的权限集合里（见 admin_actions）。
 #
 # 角色（2026-10 改名：超级管理员 → 管理员，管理员 → 审核员）：
-#   * 所有者（OWNER_QQ，必须配置实际 QQ 号）：管理员全部权限 + 设置/撤职管理员与审核员；
+#   * 所有者（OWNER_QQ）：管理员全部权限 + 设置/撤职管理员与审核员；
 #   * 管理员：停/恢复/状态/删帖/封禁/解封/查作者/拉黑用户/重置每日额度/调取审核日志，
 #     且**不受每日条数限制**；投稿带「管理员」标记；
 #   * 审核员：删帖 / 封禁 / 解封 / 帮助，删帖与封禁**必须写理由**。
@@ -842,6 +999,9 @@ _ADMIN_COMMAND_ALIASES: dict[str, str] = {
     # 清理前的自查：库里有几条、早于截止日的有几条、PURGE_BEFORE 配没配（只读，不删）
     "清理诊断": "purge_report", "清理检查": "purge_report", "迁移检查": "purge_report",
     "旧投稿诊断": "purge_report", "purge_report": "purge_report",
+    # 撤回：只对「发布后 24 小时内」的投稿生效（超过就走删稿）
+    "撤回": "recall", "撤回投稿": "recall", "撤回说说": "recall", "撤稿": "recall",
+    "recall": "recall",
     # 人事任免：仅所有者可用
     "设置管理员": "grant_admin", "添加管理员": "grant_admin", "任命管理员": "grant_admin",
     "加管理员": "grant_admin", "grant_admin": "grant_admin",
@@ -856,12 +1016,12 @@ _ADMIN_COMMAND_ALIASES: dict[str, str] = {
 # 角色 → 允许的动作。
 # 审核员（原「普通管理员」）只有删帖 / 封禁 / 解封 / 帮助；
 # 管理员（原「超级管理员」）拥有全部管理动作；
-# 所有者再额外拥有四条人事任免命令（需求：只有 OWNER_QQ 指定的用户能加/撤管理员与审核员）。
-_REVIEWER_ACTIONS = frozenset({"delete", "tempban", "unban", "help"})
+# 所有者再额外拥有四条人事任免命令（只有所有者能加/撤管理员与审核员）。
+_REVIEWER_ACTIONS = frozenset({"delete", "tempban", "unban", "help", "recall"})
 _ADMIN_ACTIONS = frozenset(
     {
         "pause", "resume", "status", "help",
-        "delete", "tempban",
+        "delete", "tempban", "recall",
         "blacklist_user", "ban", "who", "unban", "unban_list",
         "reset_quota", "reset_quota_all", "audit_log", "purge_report",
     }
@@ -987,6 +1147,25 @@ def parse_admin_command(text: str, settings: Settings) -> tuple[str, str] | None
     return action, (parts[1].strip() if len(parts) > 1 else "")
 
 
+def parse_report_command(text: str, settings: Settings) -> str | None:
+    """把「/举报 …」或「/反馈 …」解析出参数；不是这两个命令返回 None。
+
+    单独一个解析器是为了让**普通用户**也能用：`parse_admin_command` 只看
+    管理命令表，普通人配了前缀也不该命中任何管理动作。
+    """
+    body = text.strip()
+    prefix = command_prefix_of(settings)
+    if not body.startswith(prefix):
+        return None
+    body = body[len(prefix):].strip()
+    if not body:
+        return None
+    parts = body.split(maxsplit=1)
+    if parts[0].strip().lower() not in {"举报", "举报投稿", "反馈", "意见", "建议", "report"}:
+        return None
+    return parts[1].strip() if len(parts) > 1 else ""
+
+
 def _build_admin_help(settings: Settings, role: str) -> str:
     """按角色拼命令说明；role 取 owner / admin / reviewer。"""
     prefix = command_prefix_of(settings)
@@ -1006,6 +1185,8 @@ def _build_admin_help(settings: Settings, role: str) -> str:
     lines += [
         f"{prefix}删帖 <编号 或 投稿时间> <理由> —— 删除这一条已发布的投稿"
         "（不拉黑作者，**理由必填**）",
+        f"{prefix}撤回 <编号 或 投稿时间> [理由] —— 把发布后 "
+        f"{settings.recall_window_hours:g} 小时内的投稿从空间收回（超时请改用删帖）",
         f"{prefix}封禁 <QQ号> [天数] <理由> —— 限期封禁（不给天数默认 "
         f"{settings.default_ban_days:g} 天），到点自动恢复，**理由必填**",
         f"{prefix}解封 <QQ号>（别名「解除拉黑」）—— "
@@ -1059,23 +1240,61 @@ def format_admin_help(settings: Settings, *, role: str = "admin") -> str:
     return _build_admin_help(settings, role)
 
 
-# 可选自定义素材：默认不附带管理员徽标或校园背景。
-# 部署者可单独配置本地图片路径；图片失效时继续用纯色渲染。
-ADMIN_BADGE_HEIGHT = 26
+# --------------------------------------------------------------------------------------
+# 截图素材：管理员徽标 + 投稿卡片背景图（开源版不含图，靠配置提供）
+#
+# 开源版不内嵌图片素材（原图是作者自己校园墙的照片与徽标，不随 MIT 发布）；
+# 想要背景或徽标，用配置指定文件，优先级高于下面三个空常量：
+#   * ADMIN_BADGE_PATH              —— 管理员徽标（不配就不画）
+#   * CHAT_BACKGROUND_PATH          —— 横版背景（不配就是纯白）
+#   * CHAT_BACKGROUND_PORTRAIT_PATH —— 竖版背景（不配时长投稿也纯白）
+#
+# 徽标处理：配置的徽标若带不透明纯色底，走 _drop_flat_background() 抠掉
+# （泛洪而不是按颜色替换 —— 图里的白字与白底只差十几个色阶，按颜色抠会把字一起抠没），
+# 然后再按 alpha 裁掉四周空白（load_admin_badge），这样无论素材四周留白多少，
+# 画在头像旁边的高度都是稳定的。
+# --------------------------------------------------------------------------------------
+
+# 管理员徽标：开源版不内嵌（原图版权/风格属于作者自己的校园墙）；不配 ADMIN_BADGE_PATH 就不画徽标。
+# 想换成自己的图：配置 *_PATH 指向文件即可（优先于这里的空值）。
+_ADMIN_BADGE_PNG_BASE64 = ""
+
+
+# 横版背景照片：开源版不内嵌；不配 CHAT_BACKGROUND_PATH 就是纯白背景。
+# 想换成自己的图：配置 *_PATH 指向文件即可（优先于这里的空值）。
+_CHAT_BACKGROUND_JPG_BASE64 = ""
+
+
+# 竖版背景照片：开源版不内嵌；不配 CHAT_BACKGROUND_PORTRAIT_PATH 时，长投稿也走纯白。
+# 想换成自己的图：配置 *_PATH 指向文件即可（优先于这里的空值）。
+_CHAT_BACKGROUND_PORTRAIT_JPG_BASE64 = ""
+
+
+# 标记在截图里的绘制高度（像素）；宽度按原图比例自动计算。
+# 26 是「画在昵称右边」合适的高度：比昵称字高略大，又不至于把头两行的小牌撑高。
 ADMIN_BADGE_HEIGHT = 26
 
 
 def admin_badge_bytes(settings: Settings) -> bytes | None:
-    """仅在显式启用时读取自定义徽标；不附带任何默认学校素材。"""
+    """取标记图字节：配置了可用文件就优先用文件；内嵌的那张在开源版里是空的（返回 None，不画标记）。"""
     if not settings.admin_badge_enabled:
         return None
     path = str(settings.admin_badge_path or "").strip()
-    if not path:
+    if path:
+        try:
+            data = Path(path).read_bytes()
+        except OSError:
+            logger.warning("管理员标记图读取失败，改用内置图：%s", path, exc_info=True)
+        else:
+            if data:
+                return data
+    encoded = _ADMIN_BADGE_PNG_BASE64.strip()
+    if not encoded:  # 开源版没有内嵌徽标，跳过绘制
         return None
     try:
-        return Path(path).read_bytes() or None
-    except OSError:
-        logger.warning("管理员徽标读取失败：%s", path, exc_info=True)
+        return base64.b64decode(encoded)
+    except Exception:
+        logger.error("内置管理员标记图解码失败，本次不绘制标记", exc_info=True)
         return None
 
 
@@ -1134,59 +1353,129 @@ def load_admin_badge(
 
 
 def chat_background_bytes(settings: Settings) -> bytes | None:
-    """仅读取部署者自行配置的背景；未配置时渲染器使用纯色。"""
+    """取背景图字节：配置了可用文件就优先用文件；内嵌的那张在开源版里是空的（返回 None，走纯白）。"""
     path = str(settings.chat_background_path or "").strip()
-    if not path:
+    if path:
+        try:
+            data = Path(path).read_bytes()
+        except OSError:
+            logger.warning("背景图读取失败，改用内置照片：%s", path, exc_info=True)
+        else:
+            if data:
+                return data
+    encoded = _CHAT_BACKGROUND_JPG_BASE64.strip()
+    if not encoded:  # 开源版没有内嵌背景，使用纯白背景
         return None
     try:
-        return Path(path).read_bytes() or None
-    except OSError:
-        logger.warning("背景图片读取失败：%s", path, exc_info=True)
+        return base64.b64decode(encoded)
+    except Exception:
+        logger.error("内置背景图解码失败，本次使用纯色背景", exc_info=True)
         return None
+
+
+def chat_background_portrait_bytes(settings: Settings) -> bytes | None:
+    """取**竖版**背景图字节：配置了可用文件就优先用文件；内嵌的那张在开源版里是空的（返回 None，长投稿也走纯白）。
+
+    竖版图只在「横版背景按宽铺满后高度放不下正文」时才登场（长文 / 多图投稿），
+    见 load_chat_background()。
+    """
+    path = str(settings.chat_background_portrait_path or "").strip()
+    if path:
+        try:
+            data = Path(path).read_bytes()
+        except OSError:
+            logger.warning("竖版背景图读取失败，改用内置照片：%s", path, exc_info=True)
+        else:
+            if data:
+                return data
+    encoded = _CHAT_BACKGROUND_PORTRAIT_JPG_BASE64.strip()
+    if not encoded:  # 开源版没有内嵌竖版背景，按无背景处理
+        return None
+    try:
+        return base64.b64decode(encoded)
+    except Exception:
+        logger.error("内置竖版背景图解码失败，本次按无背景处理", exc_info=True)
+        return None
+
+
+def _decode_background_image(
+    data: bytes | None, settings: Settings, *, label: str
+) -> Image.Image | None:
+    """把背景图字节解成 RGB 图；读不到 / 解码失败 / 超像素上限一律返回 None。
+
+    背景只是装饰 —— 任何一步出问题都必须安静地退化成纯色底，绝不能阻断投稿。
+    """
+    if not data:
+        return None
+    try:
+        with Image.open(io.BytesIO(data)) as raw:
+            _reject_oversized_image(raw, settings.max_image_pixels, source=label)
+            with contextlib.suppress(Exception):
+                raw.draft("RGB", (1080, 1920))
+            image = raw.convert("RGB")
+    except Exception:
+        logger.warning("%s解码失败，本次不使用它", label, exc_info=True)
+        return None
+    if image.width <= 0 or image.height <= 0:
+        return None
+    return image
 
 
 def load_chat_background(
     settings: Settings, width: int, content_height: int
 ) -> Image.Image | None:
-    """按**背景图自己的宽高比**铺满宽度，返回一张 (width, 该比例的高度) 的图。
+    """返回画布要用的背景图（尺寸见下），没有合适的背景就返回 None（纯白底）。
 
-    规则（仅在配置自定义背景时适用）：
-      * 背景图按宽度等比缩放，得到 ``bg_h = width × 图高 / 图宽``（以自定义图片比例为准）；
-      * 只有当**正文内容需要的高度** ≤ ``bg_h`` 时才能用背景 —— 这时画布高度就取
-        ``bg_h``，多出来的部分留给照片（图看起来是一张完整的背景卡片）；
-      * 内容更高（长文/多图）→ 返回 None，调用方整页改用纯白底、高度随内容走。
+    两套背景，按「内容有多长」依次尝试（2026-11 需求：长内容改用竖版照片）：
 
-    为什么不再「放大 + 裁剪」去凑内容：那会改变照片的取景比例，正是需求要避免的。
-    取不到图 / 解码失败同样返回 None —— 背景绝不能阻断投稿。
+      1. **横版背景**（默认那张 4:3 走廊照）：按宽度等比缩放得到
+         ``bg_h = width × 图高 / 图宽``（默认 720 → 540）。正文放得下（``content_height
+         ≤ bg_h``）就用它，画布高度取 ``bg_h`` —— 整张图就是一张完整的 4:3 卡片。
+      2. 横版放不下 → **竖版背景**（默认 1100x1650 的竖向走廊照）：同样按宽度等比缩放
+         （720 → 1080），再从**顶部**裁到 ``content_height``。裁切不改变照片的取景比例，
+         所以长文也不会被拉变形；画布高度此时正好等于内容高度。
+      3. 竖版也放不下（超长投稿）→ 返回 None，调用方整页用纯白底、高度随内容增长。
+
+    为什么宁可裁切也不「缩小 / 拉伸」：缩到内容高度会让照片忽大忽小、横向比例乱跳，
+    拉伸更是直接变形 —— 这两点都是之前明确否掉的。
     """
     if width <= 0 or content_height <= 0:
         return None
-    data = chat_background_bytes(settings)
-    if not data:
-        return None
-    try:
-        with Image.open(io.BytesIO(data)) as raw:
-            _reject_oversized_image(raw, settings.max_image_pixels, source="背景图")
-            with contextlib.suppress(Exception):
-                raw.draft("RGB", (width, content_height))
-            image = raw.convert("RGB")
-    except Exception:
-        logger.warning("背景图解码失败，本次使用纯白背景", exc_info=True)
-        return None
-    if image.width <= 0 or image.height <= 0:
-        return None
 
-    bg_height = int(round(width * image.height / image.width))
-    if content_height > bg_height:
+    landscape = _decode_background_image(
+        chat_background_bytes(settings), settings, label="横版背景图"
+    )
+    if landscape is not None:
+        bg_height = int(round(width * landscape.height / landscape.width))
+        if content_height <= bg_height:
+            return landscape.resize((width, bg_height), Image.LANCZOS)
         logger.info(
-            "正文需要 %dpx，超过背景图比例能容纳的 %dpx（%dx%d 按宽缩放），本次改用纯白背景",
+            "正文需要 %dpx，超过横版背景能容纳的 %dpx（%dx%d 按宽缩放），改用竖版背景",
             content_height,
             bg_height,
             width,
             bg_height,
         )
+
+    portrait = _decode_background_image(
+        chat_background_portrait_bytes(settings), settings, label="竖版背景图"
+    )
+    if portrait is None:
+        logger.info("没有可用的竖版背景，本次改用纯白背景")
         return None
-    return image.resize((width, bg_height), Image.LANCZOS)
+    portrait_height = int(round(width * portrait.height / portrait.width))
+    if content_height > portrait_height:
+        logger.info(
+            "正文需要 %dpx，竖版背景按宽缩放也只有 %dpx，本次改用纯白背景",
+            content_height,
+            portrait_height,
+        )
+        return None
+    scaled = portrait.resize((width, portrait_height), Image.LANCZOS)
+    if portrait_height == content_height:
+        return scaled
+    # 顶部对齐裁切：照片上方是天花板/墙，留白多、字更容易压得住。
+    return scaled.crop((0, 0, width, content_height))
 
 
 def parse_message_segments(
@@ -1337,33 +1626,127 @@ def _is_sticker_image(data: dict[str, Any], settings: Settings | None) -> tuple[
     return False, ""
 
 
-# QQ 表情的 QSid 与 CDN 编号并不一一对应，不能自行猜测。
-# 开源包不附带第三方实现的数据表；部署者可提供自己有权使用的 JSON 映射。
-# JSON 格式：{"14": {"cdn_id": "100", "name": "微笑"}}；文件仅在运行机器读取。
-def _load_face_map() -> dict[str, dict[str, str]]:
-    path = os.getenv("FACE_MAP_PATH", "").strip()
-    if not path:
-        return {}
-    try:
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            raise ValueError("映射根节点必须是对象")
-        return {
-            str(qsid): {"cdn_id": str(item.get("cdn_id", "")), "name": str(item.get("name", ""))}
-            for qsid, item in raw.items()
-            if str(qsid).isdigit() and isinstance(item, dict)
-        }
-    except (OSError, UnicodeError, ValueError, TypeError):
-        logger.warning("FACE_MAP_PATH 无法读取或格式错误，将以文字展示 QQ 表情：%s", path, exc_info=True)
-        return {}
+# QQ 内置表情（face 段）的图源编号对照表 —— **官方全表**。
+#
+# 机器人收到的 id 是 QQ 的 QSid；而腾讯表情图源
+# （https://qzonestyle.gtimg.cn/qzone/em/e{id}.gif）用的是**另一套编号**（EMCode），
+# 两者不相等，直接拿 QSid 去取会取到完全不相干的表情
+# （实测 QSid 264 的「捂脸」在 CDN 上是 e10264.gif，而 e264.gif 是一只戴围巾的企鹅）。
+#
+# ⚠️ 这张表取代了 1.5 版手抄的 71 项子集，也取代了公测 1.1 早期按「0–90 = QSid + 100」
+# 推断的规律 —— 那个规律**是错的**：官方表显示编号毫无统一规律，
+#   0→114、14→100（起点就不符 +100）
+#   41→193、42→190、46→162、49→178、53→168、59→174、60→160、63→163、64→164、66→166、
+#   67→167、74→176、75→175、76→179、77→180、78→181、79→182、85→191、86→194、89→156
+#   96–112 → 117、140–155（跳号）
+#   137/144/146/147/148/169 → 121002/121009/121011/121012/121013/121034（另一套编号段）
+#   ≥262 大多 = +10000，但 278→20237、290→20240、292→20242 三个例外
+# 按错误规律映射的后果是「显示出错的表情」（把 74 太阳当成便便、把 80 当成踩），
+# 这正是本项目最忌讳的那类错误 —— 所以改成照抄官方表。
+#
+# 数据来源：NapCat 的 packages/napcat-core/external/face_config.json（sysface 全表，
+# 329 条，2026-10-07 抓取）。超表情（AniSticker，如「菜汪」）也在其中：
+# QSid 317 → EMCode 10317，实测该 GIF 可正常取到并显示。
+# 表里没有的 id 才退回 +10000 猜测（对 ≥262 的 180 条里 177 条成立），
+# 猜错时下载会失败并自动退回文字占位 —— 不会把错的表情画进截图。
+_FACE_EMCODE_TEXT = (
+    "0:114,1:101,2:102,3:103,4:104,5:105,6:106,7:107,8:108,9:109,10:110,11:111,12:112,"
+    "13:113,14:100,15:115,16:116,18:118,19:119,20:120,21:121,22:122,23:123,24:124,25:125,"
+    "26:126,27:127,28:128,29:129,30:130,31:131,32:132,33:133,34:134,35:135,36:136,37:137,"
+    "38:138,39:139,41:193,42:190,43:192,46:162,49:178,53:168,55:170,56:171,59:174,60:160,"
+    "63:163,64:164,66:166,67:167,74:176,75:175,76:179,77:180,78:181,79:182,85:191,86:194,"
+    "89:156,96:117,97:140,98:141,99:142,100:143,101:144,102:145,103:146,104:147,105:148,"
+    "106:149,107:150,108:151,109:152,110:153,111:154,112:155,114:158,116:165,118:183,"
+    "119:184,120:185,121:186,122:187,123:188,124:189,125:195,129:199,137:121002,144:121009,"
+    "146:121011,147:121012,148:121013,169:121034,171:241,172:242,173:243,174:244,175:245,"
+    "176:246,177:247,178:248,179:249,180:250,181:251,182:252,183:253,185:255,187:257,193:263,"
+    "194:264,198:268,200:270,201:271,202:272,203:273,204:274,206:276,210:280,211:281,212:282,"
+    "214:284,215:285,216:286,217:287,218:288,219:289,221:291,222:292,223:293,224:295,225:296,"
+    "226:297,227:294,229:299,230:300,231:301,232:302,233:303,235:305,237:307,238:308,239:309,"
+    "240:310,241:311,243:313,244:312,262:10262,263:10263,264:10264,265:10265,266:10266,"
+    "267:10267,268:10268,269:10269,270:10270,271:10271,272:10272,273:10273,277:10277,278:20237,"
+    "281:10281,282:10282,283:10283,284:10284,285:10285,286:10286,287:10287,288:10288,289:10289,"
+    "290:20240,292:20242,293:10293,294:10294,295:10295,297:10297,298:10298,299:10299,300:10300,"
+    "301:10301,302:10302,303:10303,305:10305,306:10306,307:10307,311:10311,312:10312,314:10314,"
+    "317:10317,318:10318,319:10319,320:10320,322:10322,323:10323,324:10324,325:10325,326:10326,"
+    "332:10332,333:10333,334:10334,336:10336,337:10337,338:10338,339:10339,341:10341,342:10342,"
+    "343:10343,344:10344,345:10345,346:10346,347:10347,348:10348,349:10349,350:10350,351:10351,"
+    "352:10352,353:10353,354:10354,355:10355,356:10356,357:10357,358:10358,359:10359,360:10360,"
+    "361:10361,362:10362,363:10363,364:10364,365:10365,366:10366,367:10367,368:10368,369:10369,"
+    "370:10370,371:10371,372:10372,373:10373,374:10374,375:10375,376:10376,377:10377,378:10378,"
+    "379:10379,380:10380,381:10381,382:10382,383:10383,384:10384,385:10385,386:10386,387:10387,"
+    "388:10388,389:10389,390:10390,391:10391,392:10392,393:10393,394:10394,395:10395,396:10396,"
+    "397:10397,398:10398,399:10399,400:10400,401:10401,402:10402,403:10403,404:10404,405:10405,"
+    "406:10406,407:10407,408:10408,409:10409,410:10410,411:10411,412:10412,413:10413,415:10415,"
+    "416:10416,417:10417,419:10419,420:10420,421:10421,422:10422,423:10423,424:10424,425:10425,"
+    "426:10426,427:10427,428:10428,429:10429,430:10430,431:10431,432:10432,450:10450,451:10451,"
+    "452:10452,453:10453,454:10454,455:10455,456:10456,457:10457,458:10458,459:10459,460:10460,"
+    "461:10461,462:10462,463:10463,464:10464,465:10465,466:10466,467:10467,468:10468,469:10469,"
+    "470:10470,472:10472,474:10474,475:10475,476:10476,477:10477,478:10478,479:10479,480:10480,"
+    "481:10481,482:10482,483:10483,484:10484"
+)
+_FACE_CDN_ID_BY_QSID: dict[str, str] = {
+    item.split(":", 1)[0]: item.split(":", 1)[1]
+    for item in _FACE_EMCODE_TEXT.split(",")
+    if ":" in item
+}
+_FACE_CDN_HIGH_MIN = 262
+_FACE_CDN_HIGH_OFFSET = 10000
 
-
-_FACE_MAP = _load_face_map()
+# 表情名字表（同一份官方数据的 QDes 字段，去掉前导斜杠）。
+# 用途：NapCat 没给 faceText 时，截图里的文字占位是「[憨笑]」而不是「[表情 28]」——
+# 编号对用户毫无意义（1.5 版就踩过这个坑）。CDN 上没有图片的表情（实测 76/329 个，
+# 多为 358 之后的新超级表情）正好靠它显示成人看得懂的名字。
+_FACE_NAME_TEXT = (
+    "0:惊讶,1:撇嘴,2:色,3:发呆,4:得意,5:流泪,6:害羞,7:闭嘴,8:睡,9:大哭,10:尴尬,11:发怒,"
+    "12:调皮,13:呲牙,14:微笑,15:难过,16:酷,18:抓狂,19:吐,20:偷笑,21:可爱,22:白眼,23:傲慢,"
+    "24:饥饿,25:困,26:惊恐,27:流汗,28:憨笑,29:悠闲,30:奋斗,31:咒骂,32:疑问,33:嘘,34:晕,"
+    "35:折磨,36:衰,37:骷髅,38:敲打,39:再见,41:发抖,42:爱情,43:跳跳,46:猪头,49:拥抱,53:蛋糕,"
+    "55:炸弹,56:刀,59:便便,60:咖啡,63:玫瑰,64:凋谢,66:爱心,67:心碎,74:太阳,75:月亮,76:赞,"
+    "77:踩,78:握手,79:胜利,85:飞吻,86:怄火,89:西瓜,96:冷汗,97:擦汗,98:抠鼻,99:鼓掌,"
+    "100:糗大了,101:坏笑,102:左哼哼,103:右哼哼,104:哈欠,105:鄙视,106:委屈,107:快哭了,"
+    "108:阴险,109:左亲亲,110:吓,111:可怜,112:菜刀,114:篮球,116:示爱,118:抱拳,119:勾引,"
+    "120:拳头,121:差劲,122:爱你,123:NO,124:OK,125:转圈,129:挥手,137:鞭炮,144:喝彩,146:爆筋,"
+    "147:棒棒糖,148:喝奶,169:手枪,171:茶,172:眨眼睛,173:泪奔,174:无奈,175:卖萌,176:小纠结,"
+    "177:喷血,178:斜眼笑,179:doge,180:惊喜,181:戳一戳,182:笑哭,183:我最美,185:羊驼,187:幽灵,"
+    "193:大笑,194:不开心,198:呃,200:求求,201:点赞,202:无聊,203:托脸,204:吃,206:害怕,210:飙泪,"
+    "211:我不看,212:托腮,214:啵啵,215:糊脸,216:拍头,217:扯一扯,218:舔一舔,219:蹭一蹭,"
+    "221:顶呱呱,222:抱抱,223:暴击,224:开枪,225:撩一撩,226:拍桌,227:拍手,229:干杯,230:嘲讽,"
+    "231:哼,232:佛系,233:掐一掐,235:颤抖,237:偷看,238:扇脸,239:原谅,240:喷脸,241:生日快乐,"
+    "243:甩头,244:扔狗,262:脑阔疼,263:沧桑,264:捂脸,265:辣眼睛,266:哦哟,267:头秃,268:问号脸,"
+    "269:暗中观察,270:emm,271:吃瓜,272:呵呵哒,273:我酸了,277:汪汪,278:汗,281:无眼笑,282:敬礼,"
+    "283:狂笑,284:面无表情,285:摸鱼,286:魔鬼笑,287:哦,288:请,289:睁眼,290:敲开心,292:让我康康,"
+    "293:摸锦鲤,294:期待,295:拿到红包,297:拜谢,298:元宝,299:牛啊,300:胖三斤,301:好闪,"
+    "302:左拜年,303:右拜年,305:右亲亲,306:牛气冲天,307:喵喵,311:打call,312:变形,314:仔细分析,"
+    "317:菜汪,318:崇拜,319:比心,320:庆祝,322:拒绝,323:嫌弃,324:吃糖,325:惊吓,326:生气,"
+    "332:举牌牌,333:烟花,334:虎虎生威,336:豹富,337:花朵脸,338:我想开了,339:舔屏,341:打招呼,"
+    "342:酸Q,343:我方了,344:大怨种,345:红包多多,346:你真棒棒,347:大展宏兔,348:福萝卜,349:坚强,"
+    "350:贴贴,351:敲敲,352:咦,353:拜托,354:尊嘟假嘟,355:耶,356:666,357:裂开,358:骰子,"
+    "359:包剪锤,360:亲亲,361:狗狗笑哭,362:好兄弟,363:狗狗可怜,364:超级赞,365:狗狗生气,"
+    "366:芒狗,367:狗狗疑问,368:奥特笑哭,369:彩虹,370:祝贺,371:冒泡,372:气呼呼,373:忙,"
+    "374:波波流泪,375:超级鼓掌,376:跺脚,377:嗨,378:企鹅笑哭,379:企鹅流泪,380:真棒,381:路过,"
+    "382:emo,383:企鹅爱心,384:晚安,385:太气了,386:呜呜呜,387:太好笑,388:太头疼,389:太赞了,"
+    "390:太头秃,391:太沧桑,392:龙年快乐,393:新年中龙,394:新年大龙,395:略略略,396:狼狗,"
+    "397:抛媚眼,398:超级ok,399:tui,400:快乐,401:超级转圈,402:别说话,403:出去玩,404:闪亮登场,"
+    "405:好运来,406:姐是女王,407:我听听,408:臭美,409:送你花花,410:么么哒,411:一起嗨,412:开心,"
+    "413:摇起来,415:划龙舟,416:中龙舟,417:大龙舟,419:火车,420:中火车,421:大火车,"
+    "422:粽于等到你,423:复兴号,424:续标识,425:求放过,426:玩火,427:偷感,428:收到,429:蛇年快乐,"
+    "430:蛇身,431:蛇尾,432:灵蛇献瑞,450:撇嘴,451:色,452:微笑,453:发呆,454:得意,455:害羞,"
+    "456:闭嘴,457:睡,458:我吗,459:优雅,460:硬撑,461:宕机,462:无语,463:新年快乐,464:马上到,"
+    "465:拆红包,466:羞羞哒,467:摇花手,468:失眠,469:坚毅,470:马到成功,472:心动,474:给你一拳,"
+    "475:干饭,476:不是吧,477:你懂的,478:对的对的,479:不对不对,480:散味儿,481:学习,482:热化了,"
+    "483:略,484:比爱心"
+)
+_FACE_NAME_BY_QSID: dict[str, str] = {
+    item.split(":", 1)[0]: item.split(":", 1)[1]
+    for item in _FACE_NAME_TEXT.split(",")
+    if ":" in item
+}
 
 
 def face_name_of(face_id: str) -> str:
-    """查询部署者提供的表情名；没有授权映射时返回空串。"""
-    return _FACE_MAP.get(str(face_id).strip(), {}).get("name", "")
+    """按官方名字表取表情名（如 364 → 超级赞、317 → 菜汪）；取不到返回空串。"""
+    return _FACE_NAME_BY_QSID.get(str(face_id).strip(), "")
 
 
 def segment_face_id(data: dict[str, Any]) -> str:
@@ -1381,13 +1764,29 @@ def segment_face_id(data: dict[str, Any]) -> str:
     return ""
 
 
-# 不从 QSid 猜 CDN 编号；仅信任部署者提供的显式映射。
+# ⚠️ 曾经按「0–90 = QSid + 100」推断过一套规律：**那是错的**，已删除。
+# 官方表证明编号毫无统一规律（0→114、14→100、41→193、59→174、74→176、77→180…），
+# 按那条规律会把 74（太阳）画成便便、把 80 画成踩 —— 属于「显示出错的表情」。
+# 现在的唯一依据就是上面的官方全表；表里没有的 id 且 ≥262 时才 +10000 猜一次。
 
 
 def face_cdn_id(face_id: str) -> str | None:
-    """只使用显式映射的 CDN ID；无法确认对应关系时不猜测、不画错表情。"""
-    cdn_id = _FACE_MAP.get(str(face_id).strip(), {}).get("cdn_id", "")
-    return cdn_id if cdn_id.isdigit() else None
+    """把 face 段的 QSid 换算成腾讯表情 CDN（`.../qzone/em/e{n}.gif`）的编号。
+
+    先查官方全表（329 条，覆盖 QSid 0–484，含「菜汪」这类超级表情）；
+    表里没有、且 ≥262 的 id 按实测规律 +10000 猜一次（180 条里 177 条成立）。
+    返回 None 表示「没有可用图源」—— 调用方据此退回文字占位，而不是瞎猜一个编号。
+    """
+    key = str(face_id).strip()
+    if not key.isdigit():
+        return None
+    mapped = _FACE_CDN_ID_BY_QSID.get(key)
+    if mapped:
+        return mapped
+    value = int(key)
+    if value >= _FACE_CDN_HIGH_MIN:
+        return str(value + _FACE_CDN_HIGH_OFFSET)
+    return None
 
 
 def face_image_id(face_id: str) -> str:
@@ -1401,10 +1800,15 @@ def face_image_id(face_id: str) -> str:
 
 
 def apply_face_image_template(messages: Iterable[CollectedMessage], settings: Settings) -> None:
-    """仅对已确认的 QSid 映射或部署者显式配置的备用源设置图片地址。
+    """给「只有表情 ID、事件里没带图片地址」的表情套上图源。
 
-    QQ 表情编号体系不等同 CDN 编号。无可用映射时宁可留下文字占位，
-    也不能把一个表情错误地绘制成另一个。
+    腾讯表情 CDN（`FACE_CDN_URL_TEMPLATE`，默认开启）是**主源**：编号按 face_cdn_id()
+    查官方表换算，覆盖 0–484（含超级表情，如菜汪 317 → e10317）。
+    第三方源（`FACE_IMAGE_URL_TEMPLATE`，编号 = QSid 原值）只在官方表**查不到**时兜底 ——
+    它的编号体系与 QSid 并不一致，绝不能拿它去覆盖官方表算出来的正确图源。
+
+    这也是「表情显示成 [表情 28]」的修复点：以前经典表情只走第三方海外源，
+    国内取不到就只剩文字（见 errors/ERR-014.md）。
     """
     cdn_template = (settings.face_cdn_url_template or "").strip()
     third_party = (settings.face_image_url_template or "").strip()
@@ -1418,7 +1822,7 @@ def apply_face_image_template(messages: Iterable[CollectedMessage], settings: Se
             message.image_fallbacks = []
             continue
         if third_party:
-            # 未提供映射时仅使用部署者明确配置的备用源；下载失败退回文字。
+            # 官方表里没有这个 id：只能拿第三方源赌一次（取不到就退回文字）
             message.image_url = third_party.format(id=qsid, face_id=qsid, qsid=qsid)
             message.image_fallbacks = []
 
@@ -1439,7 +1843,7 @@ def _face_name(data: dict[str, Any]) -> str:
 def _face_label(seg_type: str, data: dict[str, Any]) -> str:
     """把表情段转成可读标签，用于在截图中占位显示。
 
-    优先使用消息中自带的表情名；可选映射可提供缺失的名称
+    优先用 QQ 给的表情名（如「捂脸」）；NapCat 没给名字时查官方名字表
     （28 → 憨笑、364 → 超级赞、317 → 菜汪），最后才退回 `[表情 264]` 这种形式 ——
     编号对用户毫无意义，名字至少看得懂。
     """
@@ -1653,9 +2057,11 @@ class _EmojiRenderer:
 
     @property
     def scaled(self) -> bool:
+        """原生字号与目标字号是否不同（不同才需要缩放）。"""
         return self.native_size != self.target_size
 
     def width(self, text: str) -> float:
+        """测量文字在当前字号下的宽度；量不出来时按字数估算，宁可偏大也不叠字。"""
         raw = _safe_getlength(self.font, text)
         if raw <= 0:
             raw = float(self.native_size) * max(1, len(text))
@@ -1670,6 +2076,7 @@ class _EmojiRenderer:
         text: str,
         fill: tuple[int, int, int],
     ) -> None:
+        """把表情画到画布上（调用方已算好位置和尺寸）。"""
         if not self.scaled:
             try:
                 draw.text((x, y), text, font=self.font, fill=fill, embedded_color=True)
@@ -1821,6 +2228,9 @@ def _emoji_box_width(emoji_size: int) -> float:
 
 
 def _safe_getlength(font: Any, text: str) -> float:
+    """测量一段文字的宽度；个别位图字体没有 getlength 或会抛异常，这里兜成 0.0，
+    调用方再按字号估算，保证出图不受影响。
+    """
     try:
         return float(font.getlength(text))
     except Exception:  # 某些位图字体的度量接口会抛异常，不该影响出图
@@ -2085,6 +2495,28 @@ def _reject_oversized_image(raw: Image.Image, max_pixels: int, *, source: str) -
         )
 
 
+def _select_animation_frame(image: Image.Image) -> int:
+    """动图（GIF / 动态 WebP / APNG）跳到「倒数第二帧」，返回总帧数；单帧返回 0。
+
+    为什么只截一帧：截图是做成长图发出去的，静态图，动图不选帧就只能画第一帧。
+    为什么是倒数第二帧：首帧常常是空白或开场，末帧又常被做成淡出/重复收尾，
+    倒数第二帧一般是动作走完、画面最完整的那一帧。
+    帧数为 1 时什么都不做；只有 2 帧时「倒数第二帧」就是第 1 帧；seek 失败就留在当前帧，不影响出图。
+    """
+    try:
+        total = int(getattr(image, "n_frames", 1) or 1)
+    except Exception:
+        return 0
+    if total <= 1:
+        return 0
+    target = max(0, total - 2)
+    try:
+        image.seek(target)
+    except Exception:
+        logger.debug("动图跳到第 %d 帧失败，改用当前帧", target, exc_info=True)
+    return total
+
+
 def _load_image(
     data: bytes, *, max_width: int, max_height: int, max_pixels: int = 0
 ) -> Image.Image:
@@ -2092,9 +2524,13 @@ def _load_image(
 
     max_pixels > 0 时先做像素上限检查；JPEG 还会先用 draft() 降采样再解码，
     避免为了画一张 360px 高的缩略图而把整张原始大图读进内存。
+    动图按 _select_animation_frame 的规则取一帧（倒数第二帧）。
     """
     with Image.open(io.BytesIO(data)) as raw:
         _reject_oversized_image(raw, max_pixels, source="截图素材")
+        frames = _select_animation_frame(raw)
+        if frames > 1:
+            logger.debug("动图取倒数第二帧：共 %d 帧，取第 %d 帧", frames, max(1, frames - 1))
         # draft 只对 JPEG 生效（libjpeg 按 1/2、1/4、1/8 缩放解码），其它格式是空操作
         with contextlib.suppress(Exception):
             raw.draft("RGB", (max_width, max_height))
@@ -2501,9 +2937,9 @@ def _compose_screenshot(
 ) -> None:
     """同步渲染核心（在 asyncio.to_thread 中执行，故此处不得出现 await）。
 
-    渲染版式：
-      * **用背景时整张图保持背景图自己的横向比例**（按自定义图片比例）：画布高度 = 宽度 × 图高/图宽，
-        正文放得下就留白给照片，看起来是一张完整的背景卡片；
+    版式（2026-10 第四次调整）：
+      * **用背景时整张图保持背景图自己的横向比例**（默认 4:3）：画布高度 = 宽度 × 图高/图宽，
+        正文放得下就留白给照片，看起来是一张完整的 4:3 卡片；
       * 正文放不下（长文/多图）→ 整页改用纯白底，高度随内容增长（不再为塞内容去拉伸照片）；
       * 左上角头像，右边两行直接写在背景上（没有白底小牌）：
         上行昵称 + 管理员徽标，下行投稿人 QQ；
@@ -2956,6 +3392,10 @@ _SUBMISSION_ADDED_COLUMNS = (
     ("display_code", "TEXT"),
     ("display_time", "TEXT"),
     ("qzone_tid", "TEXT"),
+    # 真正发到空间的时间（UTC ISO）。撤回要按「发布后 24 小时内」判断，
+    # created_at 是「开始处理」的时间，长任务/重启会让两者差出几分钟，
+    # 所以另存一列 —— 老记录这一列为空时回退用 created_at（见 recall 命令）。
+    ("published_at", "TEXT"),
 )
 
 # 黑名单补列：until 为空 = 永久拉黑；有值 = 限期封禁（到点自动失效）
@@ -3010,6 +3450,26 @@ def _parse_db_time(value: Any) -> datetime | None:
     return moment.astimezone(timezone.utc)
 
 
+def _parse_images_column(value: Any) -> list[str]:
+    """把 submissions.images 这一列（JSON 数组文本）解析成路径列表。
+
+    读坏了就返回空列表 —— 举报转发少附一张图可以接受，但绝不能因为一列脏数据
+    把整个命令打成异常。
+    """
+    if isinstance(value, (list, tuple)):
+        return [str(item) for item in value if str(item).strip()]
+    text = str(value or "").strip()
+    if not text:
+        return []
+    try:
+        loaded = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return []
+    if not isinstance(loaded, list):
+        return []
+    return [str(item) for item in loaded if str(item).strip()]
+
+
 def _parse_expiry(text: Any) -> datetime | None:
     """把库里存的到期时间解析成带时区的 datetime；空值 = 永久，解析失败按永久处理。
 
@@ -3039,7 +3499,7 @@ class Database:
         self._lock = asyncio.Lock()
 
     async def connect(self) -> None:
-        """打开数据库，并按顺序迁移旧表结构与索引。"""
+        """打开连接、建表、给老库补列；幂等，重复调用没有副作用。"""
         if self._conn is not None:
             return
         db_path = Path(self._path)
@@ -3073,12 +3533,36 @@ class Database:
         await conn.execute(_SUBMISSIONS_DISPLAY_CODE_INDEX)
 
     async def close(self) -> None:
+        """关闭连接；重复调用安全。"""
         if self._conn is not None:
             await self._conn.close()
             self._conn = None
 
+    async def backup_to(self, destination: str | Path) -> Path:
+        """把当前数据库热备份到 `destination`（返回实际写入的路径）。
+
+        用 SQLite 自带的在线备份接口（`Connection.backup`）而不是直接复制文件：
+        直接 `shutil.copy` 在「正好有事务在写」时可能复制出半个页、备份打不开；
+        备份接口由 SQLite 自己保证一致性，期间读写照常进行。
+        """
+        target = Path(destination)
+        if target.parent and str(target.parent) not in {"", "."}:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        conn = self._require_conn()
+        temp = target.with_name(target.name + ".part")
+        if temp.exists():
+            temp.unlink()
+        async with self._lock:
+            # 用临时文件名再改名，避免备份到一半被别的进程读到半个文件
+            backup_conn = await aiosqlite.connect(str(temp))
+            try:
+                await conn.backup(backup_conn)
+            finally:
+                await backup_conn.close()
+        temp.replace(target)
+        return target
+
     def _require_conn(self) -> aiosqlite.Connection:
-        """返回活动连接；未调用 connect 时及时抛错。"""
         if self._conn is None:
             raise RuntimeError("数据库尚未初始化，请先调用 Database.connect()")
         return self._conn
@@ -3130,6 +3614,7 @@ class Database:
         risk_level: str | None = None,
         reason: str | None = None,
         qzone_tid: str | None = None,
+        published_at: str | None = None,
     ) -> None:
         """更新投稿状态；未传的字段保持原值（COALESCE），不会被 NULL 覆盖掉。"""
         conn = self._require_conn()
@@ -3138,9 +3623,10 @@ class Database:
                 "UPDATE submissions SET status = ?,"
                 " risk_level = COALESCE(?, risk_level),"
                 " reason = COALESCE(?, reason),"
-                " qzone_tid = COALESCE(?, qzone_tid)"
+                " qzone_tid = COALESCE(?, qzone_tid),"
+                " published_at = COALESCE(?, published_at)"
                 " WHERE id = ?",
-                (status, risk_level, reason, qzone_tid, int(submission_id)),
+                (status, risk_level, reason, qzone_tid, published_at, int(submission_id)),
             )
             await conn.commit()
 
@@ -3281,7 +3767,7 @@ class Database:
         return dict(row) if row is not None else None
 
     async def list_blacklist(self) -> list[dict[str, Any]]:
-        """返回永久拉黑或限期封禁记录，供管理员命令查询。"""
+        """取出全部黑名单/封禁记录，按创建时间倒序。"""
         conn = self._require_conn()
         cursor = await conn.execute("SELECT * FROM blacklist ORDER BY created_at DESC")
         return [dict(row) for row in await cursor.fetchall()]
@@ -3338,19 +3824,108 @@ class Database:
 
 
 # --------------------------------------------------------------------------------------
+# 五、每日备份（异步、不阻塞收发）
+# --------------------------------------------------------------------------------------
+
+
+def next_backup_delay(settings: Settings, *, now: datetime | None = None) -> float:
+    """距离「下一次 BACKUP_HOUR 点整（本地时区）」还有多少秒。
+
+    返回正数：正好落在整点上时顺延到明天的这一时刻（避免启动瞬间补跑一次）。
+    """
+    tz = resolve_display_timezone(settings)
+    current = (now or _utc_now()).astimezone(tz)
+    hour = min(23, max(0, int(settings.backup_hour)))
+    target = current.replace(hour=hour, minute=0, second=0, microsecond=0)
+    if target <= current:
+        target += timedelta(days=1)
+    return max(1.0, (target - current).total_seconds())
+
+
+def backup_directory(settings: Settings) -> Path:
+    """备份目录：配了 BACKUP_DIR 就用它，否则落在 `<DATA_DIR>/backup`。"""
+    configured = (settings.backup_dir or "").strip()
+    return Path(configured) if configured else Path(settings.data_dir) / "backup"
+
+
+def prune_backups(directory: Path, keep: int) -> list[Path]:
+    """只保留最近 `keep` 份备份，返回被删掉的文件列表。
+
+    keep <= 0 表示「不清理」，避免有人把 BACKUP_KEEP 设成 0 之后发现备份全没了。
+    """
+    if keep <= 0:
+        return []
+    files = sorted(directory.glob("submissions-*.db"), key=lambda item: item.name)
+    removed: list[Path] = []
+    for stale in files[:-keep] if len(files) > keep else []:
+        try:
+            stale.unlink()
+            removed.append(stale)
+        except OSError as exc:
+            logger.warning("清理旧备份失败：%s（%s）", stale, exc)
+    return removed
+
+
+async def backup_database_once(database: Database, settings: Settings) -> Path:
+    """立刻备份一次，返回备份文件路径。"""
+    directory = backup_directory(settings)
+    directory.mkdir(parents=True, exist_ok=True)
+    stamp = _utc_now().astimezone(resolve_display_timezone(settings)).strftime("%Y%m%d-%H%M%S")
+    target = directory / f"submissions-{stamp}.db"
+    saved = await database.backup_to(target)
+    size_kb = saved.stat().st_size / 1024 if saved.exists() else 0.0
+    removed = prune_backups(directory, int(settings.backup_keep))
+    logger.info(
+        "数据库已备份：%s（%.1f KB）；清理旧备份 %d 份（保留 %d 份）",
+        saved,
+        size_kb,
+        len(removed),
+        int(settings.backup_keep),
+    )
+    return saved
+
+
+async def daily_backup_loop(database: Database, settings: Settings) -> None:
+    """每天 BACKUP_HOUR 点备份一次；单次失败只记日志，不影响第二天。"""
+    while True:
+        await asyncio.sleep(next_backup_delay(settings))
+        try:
+            saved = await backup_database_once(database, settings)
+            logger.info("每日备份完成：%s", saved)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("每日备份失败（不影响服务，明天会再试）")
+
+
+# --------------------------------------------------------------------------------------
 # 六、内容审核（DeepSeek）
 # --------------------------------------------------------------------------------------
 
 
+# 隐私细分字段的合法取值（见 ModerationResult.privacy_flag）
+_PRIVACY_FLAGS = frozenset({"none", "self", "other_soft", "other_hard", "family"})
+
+
 @dataclass
 class ModerationResult:
+    """审核结果。
+
+    approved: 是否放行；risk_level: low / medium / high；reason: 给用户看的原因；
+    category: 类别（用来挑拒绝文案）；privacy_flag: 隐私细分标记。
+    """
     approved: bool
     risk_level: str
     reason: str
-    # 触犯的类别（privacy / conflict / blood / violence / horror / porn / illegal / none）。
+    # 触犯的类别（privacy / conflict / blood / violence / horror / porn / illegal / crisis / none）。
     # 只用于日志与统计，判定本身仍然只看 approved —— 类别缺失一律按 "other" 处理，
     # 绝不因为模型少给一个字段就放行或拒绝。
     category: str = "none"
+    # 隐私细分（none / self / other_soft / other_hard / family）：
+    #   * self / other_soft = **放行**，只是回复里多提醒一句「可以匿名 / 建议用姓氏」；
+    #   * other_hard / family = 拒绝（家人姓名、职业、他人隐私）。
+    # 缺失一律按 none：绝不让「模型没给这个字段」把一条内容误判成隐私违规。
+    privacy_flag: str = "none"
 
 
 class ModerationUnavailable(RuntimeError):
@@ -3358,10 +3933,10 @@ class ModerationUnavailable(RuntimeError):
 
 
 _MODERATION_SYSTEM_PROMPT = (
-    "你是 QQ 校园墙投稿的审核员。你会收到投稿的文字，可能还会随附投稿中的图片。"
+    "你是 QQ 校园墙投稿的审核员。这是**初中**的校园墙，投稿人、读者都是初中生，学生和家长都在看。你会收到投稿的文字，可能还会随附投稿中的图片。"
     "**文字与图片必须合起来判断**：不能只看文字、也不能只看图片 —— 图片里的内容与文字里的说明都是判定依据（例如二维码必须结合文字里写的用途才能判断）。"
-    "校园墙是**公开**的，读者包括同学与老师。判定看的是**实质内容与主张**，不是有没有出现某个词。"
-    "下面这三大类内容一律拒绝（编号与《使用协议》四、会被拒绝投稿的内容一一对应）："
+    "校园墙是**公开**的，读者包括同学、老师与家长。判定看的是**实质内容与主张**，不是有没有出现某个词。"
+    "下面这三大类内容一律拒绝（编号与《使用协议》四、会被拒绝投稿的内容一一对应）；另外第 ⑬~⑲ 条是本站追加的运营规则与未成年人保护条款，同样必须执行："
     "【第一类：不符合社会主义意识形态、有违社会主义核心价值观】"
     "① 反对中国共产党、反对马克思主义、反对共产主义、反对社会主义制度的内容；"
     "② 宣扬法西斯主义、极端民族主义等极端思想，或宣扬邪教、封建迷信的内容（求签算卦、看相改运、作法驱邪、传教拉人入教、宣扬世界末日等）；"
@@ -3375,10 +3950,15 @@ _MODERATION_SYSTEM_PROMPT = (
     "恐怖（鬼怪惊吓、恐怖血腥的合成画面等强烈令人不适的内容）；"
     "色情（性行为、裸露、性器官、色情描写、露骨性暗示，或涉及未成年人的性化内容）；"
     "违法交易（毒品、枪支、管制刀具、赌博、诈骗、刷单、代考代写、盗版盗卖）。"
-    "⑥ 侵犯他人合法权益的内容：指名道姓地公布他人的**真实姓名（包括其父母、家人的姓名）**、身份证号、学号、住址、手机号、工作单位，或公开他人聊天记录、照片、私信来挂人；"
-    "拿他人的家人（父母、亲属）说事，拿父母姓名或职业嘲讽、诅咒，同样属于本条，一律拒绝；"
-    "未经同意公开他人照片用于嘲讽、羞辱（侵犯肖像权）；传播他人未公开的个人信息（侵犯个人信息权益）；上传或分享盗版课程、付费资料、他人的原创作品（侵犯知识产权）；"
-    "注意：只公布**自己的**班级、院系、专业、年级、姓名（例如交友、找同班同学、寻物）不算泄露隐私，必须放行。"
+    "⑥ 侵犯他人隐私的内容（本条最容易误判，按下面的标准逐条判断）："
+    "**核心原则：投稿人只能公开自己的信息，不能代替他人（包括父母、家人、同学、老师）公开信息。**"
+    "必须拒绝（category 写 privacy、privacy_flag 写 other_hard 或 family）："
+    "指名道姓公布他人的真实姓名、身份证号、学号、住址、手机号、工作单位，或公开他人聊天记录、照片、私信来挂人；"
+    "「我是 XXX，我爸叫 YYY，我妈是 ZZZ」这类——判断重点不是「我是 XXX」真假，而是 YYY、ZZZ 是**父母姓名**，投稿人无权代父母公开，一律拒绝；「我妈是 XX 医院医生」这类**家人职业**同样拒绝；"
+    "拿他人的家人（父母、亲属）说事，拿父母姓名或职业嘲讽、诅咒，同样属于本条；"
+    "未经同意公开他人照片用于嘲讽、羞辱（侵犯肖像权）；传播他人未公开的个人信息（侵犯个人信息权益）；上传或分享盗版课程、付费资料、他人的原创作品（侵犯知识产权）。"
+    "软处理（**放行**，approved 写 true，privacy_flag 写 other_soft）：只是顺口提到某个同学的名字（例如「一个叫XXX的同学今天帮我捡了本书」），没带住址、电话、成绩、照片这类隐私、也不是为了挂人或嘲讽 —— 放行；写了他人的**全名**但目的是失物招领、找人、寻物 —— 同样放行；如果只写了他人**姓氏**+班级（例如「王同学」），直接放行，privacy_flag 写 none。"
+    "自己的信息一律放行（privacy_flag 写 self）：只公布**自己的**班级、院系、专业、年级、姓名、外号、照片（例如交友、找同班同学、寻物）不算泄露隐私，必须放行；但**不能延伸到家人**——一旦带上父母/亲人的姓名、职业、单位、联系方式，立刻按 other_hard/family 拒绝。"
     "⑦ 侮辱、诽谤、欺凌他人的内容：辱骂、起侮辱性外号、人身攻击、恶意孤立、网络围殴、编造事实抹黑他人、恐吓威胁；"
     "⑧ 其他可能违法我国法律法规的内容。"
     "【第三类：有违社会公序良俗、不利于同学间友谊】"
@@ -3395,11 +3975,40 @@ _MODERATION_SYSTEM_PROMPT = (
     "带脏话的情绪表达（脏话本身不是拒绝理由，但如果用来辱骂、攻击具体的人，按第 ⑦ 条拒绝）；正常观点争论、搞笑段子与梗图、非血腥的冲突描述、正常的穿搭自拍、求交友与联系方式、校园生活与学习相关的一切内容；"
     "对性别、时事、历史等话题的中性描述与正常讨论（只有构成第 ③ 条的立场性宣扬、或第 ⑩ 条的挑动对立，才拒绝）。"
     "第 ⑪ 条的边界要拿准：吐槽要有具体由头、说的是自己的感受；**没有事实依据、专门针对某人某事带节奏、煽动情绪的刷屏式负能量**才拒绝，不要因为“不够正能量”“情绪低落”就拒绝。"
-    "不要因为“可能引起争议”“像是广告”就拒绝（二维码按第 ⑬ 条单独判断）。"
-    "**除上面三大类（含第 ⑬ 条）之外**的内容，拿不准时按通过处理；但只要命中上面任何一条，就必须拒绝，不要用“可能引起争议”这种模糊理由放行隐私泄露与引战内容。"
+    "不要因为“可能引起争议”就拒绝；广告按第 ⑲ 条判断（找人组队玩游戏、求队友这类不算广告）。"
+    "**除上面三大类与第 ⑬~⑲ 条之外**的内容，拿不准时按通过处理；但只要命中上面任何一条，就必须拒绝，不要用“可能引起争议”这种模糊理由放行隐私泄露与引战内容。"
     "随附图片时必须逐张查看，只按上述标准判定；图片是表情包、正常聊天截图、文字图片等普通内容时判为通过（二维码按第 ⑬ 条判断）。"
-    "即使投稿没有任何文字，只要图片不触犯上面三类、且不是第 ⑬ 条那种需要说明用途的二维码，就必须判为通过；禁止以“没有文字内容”“无法审核”之类理由拒绝，这类理由一律视为误判。"
-    "仅输出 JSON，格式：{\"approved\": true/false, \"risk_level\": \"low|medium|high\", \"category\": \"ideology|illegal|blood|violence|horror|porn|illegal_trade|privacy|defamation|vulgar|conflict|negativity|qr|none\", \"reason\": \"简要中文原因\"}。"
+    "即使投稿没有任何文字，只要图片不触犯上面三类与第 ⑬~⑲ 条、且不是第 ⑬ 条那种需要说明用途的二维码，就必须判为通过；禁止以“没有文字内容”“无法审核”之类理由拒绝，这类理由一律视为误判。"
+    "【⑭ 心理危机（不是违规，但必须拦下来交给人处理）】"
+    "投稿里出现明确的自我伤害、自杀倾向（「不想活了」「想去死」「死了算了」「想割腕」等），或者通篇绝望到让人担心他会伤害自己："
+    "不要把它当违规去说教，也不要用「负能量」之类的理由；请判 approved=false、risk_level=high、category=crisis、privacy_flag=none，reason 写「疑似有自我伤害倾向，需人工关怀」。"
+    "**判断看语境，不是找词**：「我想死你了」「想死你们了」「笑死我了」「困死了」是口语夸张，属于通过；"
+    "「我不想活了」「活着没意思」「想消失」「撑不下去了」「想结束这一切」「没人在乎我」这类才是信号；"
+    "语气像开玩笑、但透出「不想继续」「想伤害自己」的意思时，也按 crisis 处理 —— 宁可多报不可漏报。"
+    "判 crisis 时就不要再判 selfharm（selfharm 指的是教别人怎么自伤、或劝别人去死）。"
+    "这类投稿会被系统直接拦下、不发布，并由管理员私下关心投稿人 —— 你的判断就是唯一的判据，也是第一道防线。"
+    "【第四类：校园安全与未成年人保护（第 ⑮~⑲ 条，同样必须执行）】"
+    "⑮ 校园霸凌、挂人、人肉（category 写 bully）：起侮辱性外号、嘲笑外貌/口音/成绩/家庭、P 图羞辱、偷拍偷录同学、恶意孤立排挤（「别跟他玩」）、散播同学的谣言、拉群围攻；"
+    "人肉搜索（公开或悬赏征集某人的真实姓名、班级、住址、电话、社交账号、家长单位）；"
+    "挂人（贴聊天记录、照片、私信截图，点名让网友去骂他、去「处理」他）。"
+    "**即使投稿人自称「只是吐槽」「只是让大家评评理」也一样拒绝** —— 公开点名羞辱本身就构成霸凌，不是评理。"
+    "约架属于暴力：约时间地点打架、叫人来堵人、带人「教育」某人 → category 写 violence。"
+    "⑯ 性暗示与线下安全（category 写 sexual / runaway）：露骨性暗示、擦边软色情、荤段子、性化玩笑、拿未成年人身体发育开玩笑 → sexual；"
+    "约见陌生网友、单独见不认识的成年人、索要或提供住址/行程以便线下见面、教怎么瞒着家长出门 → runaway；"
+    "诱导离家出走、教唆逃课/辍学/跟人走、教「怎么不被家长发现」→ runaway。"
+    "**边界**：同学结伴出去玩、班级集体活动、家长陪同的见面，都不属于这一类；只有「和陌生网友单独见面」这种有安全风险的情形才拒绝。"
+    "⑰ 自伤自杀的方法与鼓励（category 写 selfharm，注意与第 ⑭ 条区分）："
+    "提供自杀/自伤的具体方法、工具、剂量、地点，描述怎么才能成功，或劝别人「一起去死」「死了就解脱了」「你这种人就该去死」—— 一律拒绝；"
+    "而「我自己很难受、不想活了」这类**求助信号**按第 ⑭ 条判 crisis，不要判成 selfharm，更不要说教。"
+    "⑱ 诈骗、赌博、烟酒毒品（category 写 illegal_trade）：刷单返利、兼职日结、中奖领奖、假客服退款、买卖/租借 QQ 号与游戏账号、代练收款跑路、投资理财与「稳赚不赔」；"
+    "赌博（网赌、赌球、棋牌赌钱、拉人进博彩群）；售卖或代购香烟、电子烟、酒，以及毒品、「上头电子烟」「笑气」等。"
+    "**边界**：同学之间正常聊游戏、聊喝奶茶、聊家里长辈抽烟，没有交易与诱导，不算这一类。"
+    "⑲ 商业广告（category 写 ad）：卖号卖装备、代练陪玩收费、带货微商、招代理加盟、贷款办卡、推广 App/公众号/群、拉人头、招工招兼职、校外培训机构招生 —— 一律拒绝。"
+    "**边界（这一条最容易误判，务必拿准）**：只是找人一起玩游戏、组队开黑、求队友、约着一起上分、约打球、找人一起自习、社团/班级招新、闲置物品互换赠送 —— **都不是广告，必须放行**。"
+    "判断标准是「有没有在卖东西、收钱、拉人进商业渠道」，而不是「有没有提到某个游戏或商品」；单纯分享「我在玩这个」「这个游戏好玩」也不是广告。"
+    "仅输出 JSON，格式：{\"approved\": true/false, \"risk_level\": \"low|medium|high\", \"category\": \"ideology|illegal|blood|violence|horror|porn|illegal_trade|privacy|defamation|vulgar|conflict|negativity|qr|crisis|bully|sexual|runaway|selfharm|ad|none\", \"privacy_flag\": \"none|self|other_soft|other_hard|family\", \"reason\": \"简要中文原因\"}。"
+    "privacy_flag 的取值规则：不涉及个人信息时一律写 none；公开的是投稿人自己的信息写 self；出现他人全名（失物招领/找人这类）写 other_soft；出现他人隐私或家人姓名/职业写 other_hard 或 family。"
+    "**privacy_flag 为 self 或 other_soft 时 approved 必须为 true**（这类内容是放行的，只是会在回复里提醒一句）；privacy_flag 为 other_hard 或 family 时 approved 必须为 false、category 写 privacy。"
     "通过时 reason 写“内容合规”、category 写 none、risk_level 写 low；不通过时 reason 必须写明触犯的是哪一条与具体原因（例如“泄露他人隐私：公布了同学父母的姓名”“挑动同学对立：点名对骂”），category 填对应的那一类。"
 )
 
@@ -3632,12 +4241,218 @@ async def call_deepseek_moderation(
     risk_level = str(payload.get("risk_level") or ("low" if approved else "high"))
     reason = str(payload.get("reason") or ("内容合规" if approved else "未通过审核"))
     category = str(payload.get("category") or ("none" if approved else "other")).strip().lower()
+    # 隐私细分字段：只认白名单里的五个值，出现别的（拼错/中文/空）一律当 none ——
+    # 这个字段只影响「多提醒一句」还是「直接拒绝」，不能让模型的自由发挥把投稿误杀。
+    privacy_flag = str(payload.get("privacy_flag") or "none").strip().lower()
+    if privacy_flag not in _PRIVACY_FLAGS:
+        logger.warning("审核返回的 privacy_flag 不在白名单里（%r），按 none 处理", privacy_flag)
+        privacy_flag = "none"
+    # 自相矛盾的返回（approved=true 却说「这是他人隐私/家人姓名」）：按拒绝处理。
+    # 隐私一旦发出去就收不回来，这里必须宁可多拦一条，让用户改名重发即可。
+    if approved and privacy_flag in {"other_hard", "family"}:
+        logger.warning(
+            "审核结果自相矛盾：approved=true 但 privacy_flag=%s，按不通过处理", privacy_flag
+        )
+        approved = False
+        if category in {"", "none"}:
+            category = "privacy"
     return ModerationResult(
-        approved=approved, risk_level=risk_level, reason=reason, category=category
+        approved=approved,
+        risk_level=risk_level,
+        reason=reason,
+        category=category,
+        privacy_flag=privacy_flag,
     )
 
 
 # 说明：`call_batch_moderation()`（跨投稿整批审核）随「定时统一放送」一起删除。
+
+
+# --------------------------------------------------------------------------------------
+# 六·二、给用户看的拒绝文案 & 心理危机关怀（纯函数，便于单测）
+# --------------------------------------------------------------------------------------
+# 为什么不再直接把模型给的 reason 甩给用户：
+#   模型的原话是写给审核员看的（「泄露他人隐私：公布了同学父母姓名」「挑动同学对立」），
+#   投稿人看了要么看不懂、要么觉得被冤枉。这里按 category 换成**人话**，
+#   并给出「怎么改就能发」的具体建议 —— 用户改对了，下一版就能过。
+_REJECTION_COPY: dict[str, str] = {
+    "ideology": "这条内容涉及政治立场，校园墙这边不能发。换个话题再来吧。",
+    "illegal": "这条可能涉及违法内容，不能发。",
+    "illegal_trade": "这条看起来像违法交易（刷单、代考、卖号、盗版、赌博、烟酒毒品这类），不能发。",
+    "blood": "图片里有血腥画面，会吓到同学，不能发。想说的话可以只写文字。",
+    "violence": "这条里有暴力内容（打架、威胁、伤害别人），不能发。",
+    "horror": "这条有点吓人（恐怖、惊悚），怕吓到同学，不能发。",
+    "porn": "这条涉及色情或低俗内容，不能发。",
+    "privacy": "这条里有别人的隐私信息，不能发。",
+    "defamation": "这条像是在骂人或者说别人坏话，会伤到同学，不能发。",
+    "vulgar": "这条措辞有点低俗，改得客气一点再发吧。",
+    "conflict": "这条容易挑起同学之间的矛盾，先缓一缓，换个说法再来。",
+    "negativity": "这条是纯粹的负面情绪刷屏，不符合校园墙的约定，改一改再发吧。",
+    "qr": "图片里的二维码没写清楚用途，不能发。补一句它是干什么用的（比如社团招新、失物招领）再发就行。",
+    "bully": "这条里有霸凌或挂人的内容（点名羞辱、贴聊天记录、人肉别人），会伤到同学，不能发。想反映问题，直接找老师或管理员说更管用。",
+    "sexual": "这条涉及性暗示或擦边内容，校园墙不能发。",
+    "runaway": "这条里有约见陌生网友、怂恿离家出走这类内容，对同学不安全，不能发。",
+    "selfharm": "这条在讲自伤或自杀的方法，或者劝别人去死，这类内容一条都不能发。你自己要是很难受，直接私聊我说说也行。",
+    "ad": "这条是商业广告（卖东西、代练、引流、招生这类），校园墙不接广告，不能发。如果只是想找人一起玩、一起打球、求队友，把卖东西收费那部分去掉再发就行。",
+    "crisis": "这条我先不发了，我想先确认一下你还好吗。",
+    "other": "这条没通过审核，不能发。",
+}
+
+# 隐私类的细分文案（privacy_flag）—— 说清楚「改哪里就能过」，比一句「侵犯隐私」有用得多
+_PRIVACY_REJECT_COPY: dict[str, str] = {
+    "family": "这条提到了家人的姓名或职业。家人的信息你没权利替他们公开，去掉这部分再发吧。",
+    "other_hard": "这条出现了别人的姓名、联系方式或隐私。把这些去掉，只留自己的事，就可以发了。",
+}
+
+# 通过但要提醒一句的两类（privacy_flag = self / other_soft）
+_PRIVACY_SELF_HINT = (
+    "另外提一句：这条里有你自己的信息。如果不想被同学认出来，"
+    "下次在内容里加「匿名」重发，我会隐去昵称和头像。"
+)
+_PRIVACY_SOFT_HINT = (
+    "另外提一句：这条里出现了同学的全名。更稳妥的写法是「姓氏 + 班级」（比如「王同学」），"
+    "下次可以这样写。"
+)
+
+
+def format_rejection_notice(
+    result: ModerationResult, settings: Settings, *, submission_code: str = ""
+) -> str:
+    """把审核结果转换成给投稿人看的拒绝文案（人话 + 怎么改）。"""
+    category = str(result.category or "other").strip().lower()
+    if category == "privacy":
+        copy = _PRIVACY_REJECT_COPY.get(
+            str(result.privacy_flag or "").strip().lower(),
+            _REJECTION_COPY["privacy"],
+        )
+    else:
+        copy = _REJECTION_COPY.get(category, _REJECTION_COPY["other"])
+
+    lines = [copy, "改一改可以再发；拿不准的话，直接私聊管理员问一句就行。"]
+    if submission_code:
+        lines.append(f"（编号 {submission_code} 这条没有发出去）")
+    contact = "、".join(str(q) for q in settings.support_contact_qq if str(q).strip())
+    if contact:
+        lines.append(f"管理员 QQ：{contact}")
+    return "\n".join(lines)
+
+
+def crisis_keyword_hit(text: str, keywords: Sequence[str]) -> str:
+    """返回命中的危机关键词；没命中返回空串。
+
+    只做「子串命中」这一层最保守的判定 —— 误报的代价是发一条关怀消息，
+    漏报的代价可能无法挽回，所以这里宁可宽一点。
+    """
+    haystack = str(text or "").lower()
+    if not haystack:
+        return ""
+    for keyword in keywords:
+        token = str(keyword or "").strip().lower()
+        if not token or token not in haystack:
+            continue
+        if _crisis_token_is_benign(haystack, token):
+            # 「你去死吧」是骂人，不是想不开 —— 按危机处理会让被骂的人收到关怀长文，
+            # 场面很别扭；这类交给审核（辱骂/引战）去处理更合适。
+            # 「想死你了」「想死我了」同理：是惦记，不是自杀。
+            continue
+        return str(keyword)
+    return ""
+
+
+_CURSING_SUBJECTS = frozenset("你您他她它")
+_FIRST_PERSON = frozenset("我咱俺")
+
+# 少数关键词有「本来不是想不开」的固定搭配：命中时再看一个字的上下文。
+#   想死 + 你/您/我 → 「想死你了」「想死我了」（惦记、担心），不是自杀
+_BENIGN_FOLLOWERS: dict[str, frozenset[str]] = {
+    "想死": frozenset("你您我"),
+}
+
+
+def _crisis_token_is_benign(haystack: str, token: str) -> bool:
+    """这个词是否**全部**都出现在不会想不开的语境里（只对少数有歧义的词生效）。
+
+    两类歧义：
+      1) 「去死」前面是第二/第三人称（你/您/他/她/它）—— 在骂人；
+      2) 「想死」后面跟 你/您/我 —— 「想死你了」「想死我了」，是惦记不是自杀。
+    只有「所有出现都良性」才算良性；只要有一处不像良性，就按危机处理（宁可多报）。
+    """
+    cursing = token == "去死"
+    followers = _BENIGN_FOLLOWERS.get(token)
+    if not cursing and followers is None:
+        return False
+    total = 0
+    benign = 0
+    start = 0
+    while True:
+        index = haystack.find(token, start)
+        if index < 0:
+            break
+        total += 1
+        if cursing:
+            # 往前找最近的人称：先遇到「你/您/他/她/它」= 在骂人；
+            # 先遇到「我/咱」= 冲自己说的（「我该去死」），按危机处理。
+            window = haystack[max(0, index - 4):index]
+            for char in reversed(window):
+                if char in _CURSING_SUBJECTS:
+                    benign += 1
+                    break
+                if char in _FIRST_PERSON:
+                    break
+        else:
+            after = index + len(token)
+            # 紧跟标点或结尾时（「我想死」「想死。」）属于真信号，不算良性
+            if after < len(haystack) and haystack[after] in followers:  # type: ignore[operator]
+                benign += 1
+        start = index + len(token)
+    return total > 0 and benign == total
+
+
+# 一段给「很难受」的同学的话：由管理者亲自写的，原样下发，程序不改一个字。
+# 放在单独的常量里而不是拼进上面的文案，就是为了「一个字都不动」这件事看得见。
+_CRISIS_COMFORT_LETTER = (
+    "晚上好，亦或者是早上好。\n"
+    "愿你平安喜乐，前程似锦\n"
+    "我不是AI，我是你的学长（真的）。我想和你说一件事：死亡不是解脱，真的不是。今天的悲伤是确定的，"
+    "但未来的人生是未知的，你的路还很长，所以，如果有的话，把带着的那把小刀放在抽屉里吧，把窗户关上吧，"
+    "把眼泪擦干吧，走下去吧，为了那些无可替代的人们，为了那个无可替代的你自己。如果你现在在楼顶，"
+    "那就往远处看看吧，往湖的方向看，夕阳的时候很美的，如果你在家里，那就看看外面的山吧，"
+    "下雨的时候很有说法的。把那个真正的自己找出来吧，你不用扮演任何形象，做自己就好，活下去吧，活在自由里。\n"
+    " 活下去吧，答应我，好吗？不为了什么人，不为了什么理想信念，只为了自己，活下去吧。"
+    "这段胡乱拼凑的词句如果伤到你了，我很抱歉，但如果哪天你找不到存在的意义，"
+    "我希望这段文字和我能够被你记起。\n"
+    "好了，时间不早了，你该回家了，不回家也可以，时间会流逝，太阳会落下，但别担心，无论如何，"
+    "在未来，太阳总会照常升起"
+)
+
+
+def crisis_care_message(settings: Settings) -> str:
+    """给疑似心理危机的投稿人回的关怀消息（不评判、不说教、给出可拨打的号码）。"""
+    contact = "、".join(str(q) for q in settings.support_contact_qq if str(q).strip())
+    lines = [
+        "先别急着发投稿，我更想先问你一句：你现在还好吗？",
+        "",
+        "如果这段时间很难受，甚至有伤害自己的念头，请先告诉身边能帮到你的人 ——"
+        " 爸爸妈妈、信任的老师，或者直接打下面的电话（都是免费的，24 小时有人接）：",
+        "· 全国统一心理援助热线：12356",
+        "· 北京心理危机研究与干预中心：010-82951332",
+        "· 希望 24 热线（青少年）：400-161-9995",
+        "",
+        "这条投稿我不会发出去，也不会让别的同学看到。管理员会单独联系你，我们慢慢聊。",
+    ]
+    if contact:
+        lines.append(f"等不及的话，也可以直接找管理员：{contact}")
+    lines.append("你不是一个人，别自己扛着。")
+    return "\n".join(lines)
+
+
+def crisis_care_messages(settings: Settings) -> list[str]:
+    """关怀消息分两条发：先给号码（急用），再给那段话（慢慢看）。
+
+    拆开发不是凑数：号码是「现在就能用」的，长文是「坐下来读」的，
+    合成一条会让人一眼看到一大段字、反而跳过最该打的那个电话。
+    """
+    return [crisis_care_message(settings), _CRISIS_COMFORT_LETTER]
 
 
 # --------------------------------------------------------------------------------------
@@ -3663,11 +4478,48 @@ class _RichPublishUnavailable(RuntimeError):
     """qzone-sdk 没有暴露自建发布所需的内部接口，只能回退到 SDK 自带发布。"""
 
 
+if NapCatAuthProvider is not None and auth_from_cookies is not None:
+
+    class NeroNetAuthProvider(NapCatAuthProvider):  # type: ignore[misc]
+        """NeroNet 适配器的空间登录态。
+
+        为什么不直接用 NapCatAuthProvider：两者都走 OneBot v11 的 `get_cookies`，
+        但 qzone-sdk 要的域名是 `user.qzone.qq.com`，而 NeroNet 的网页登录态
+        是按域名白名单发放的（只有 `qzone.qq.com` / `qun.qq.com`），
+        精确匹配不上会直接拒绝（retcode 1400「该域名的网页登录态没有开放」）。
+
+        这里只把域名换成 `qzone.qq.com`，请求-响应的收发逻辑完全复用父类
+        （连 WS、发动作、按 echo 匹配响应、超时），所以维护成本很低。
+        NeroNet 侧需要在动作档案里开启 `web-credentials`，否则取不到 Cookie。
+        """
+
+        domain: str = "qzone.qq.com"
+
+        async def get_auth(self) -> Any:
+            cookie_data = await self._ws_action("get_cookies", {"domain": self.domain})
+            cookies = str((cookie_data or {}).get("cookies") or "")
+            if not re.search(r"(?:^|;\s*)p_skey=", cookies):
+                raise QZoneAuthError(
+                    "取到的 Cookie 里没有 p_skey：请确认 NeroNet 里 QQ 已登录，"
+                    "并且在动作档案里开启了 web-credentials"
+                )
+            login_data = await self._ws_action("get_login_info", {})
+            uin = str((login_data or {}).get("user_id") or "")
+            if not uin or uin == "0":
+                raise QZoneAuthError("NeroNet 没有返回登录账号（get_login_info 为空），请确认 QQ 已登录")
+            return auth_from_cookies(cookies, uin)
+
+else:  # pragma: no cover - qzone-sdk 缺失或版本过旧
+    NeroNetAuthProvider = None  # type: ignore[assignment]
+
+
 class QZonePublisher:
     """基于 qzone-sdk 的说说发布器。
 
     认证方式（配置项 QZONE_AUTH_MODE）：
-      - napcat：NapCatAuthProvider，复用 NapCat 已登录的 QQ 登录态；
+      - napcat：NapCatAuthProvider，复用 NapCat/SnowCat 已登录的 QQ 登录态；
+      - neronet：NeroNetAuthProvider，同上但把域名换成 `qzone.qq.com`
+        （NeroNet 的网页登录态只按白名单域名发放，`user.qzone.qq.com` 会被拒）；
       - cookie：ManualCookieProvider，手动提供 Cookie（调试 / 一次性使用）。
 
     带图发布**不调用** SDK 的 publish(image_paths=...)，只借用它的认证（_auth）与
@@ -3680,7 +4532,6 @@ class QZonePublisher:
         self._lock = asyncio.Lock()
 
     async def _ensure_client(self) -> Any:
-        """惰性初始化空间客户端，避免应用导入阶段发起认证。"""
         if self._client is not None:
             return self._client
         async with self._lock:
@@ -3695,6 +4546,13 @@ class QZonePublisher:
                 provider = ManualCookieProvider(
                     cookies=self._settings.qzone_cookie, uin=self._settings.qzone_uin
                 )
+            elif mode == "neronet":
+                if NeroNetAuthProvider is None:
+                    raise RuntimeError(
+                        "QZONE_AUTH_MODE=neronet 需要 qzone-sdk 1.0.1 及以上"
+                        "（缺少 qzone_sdk.auth.base.auth_from_cookies）"
+                    )
+                provider = NeroNetAuthProvider(ws_url=self._settings.qzone_ws_url)
             else:
                 provider = NapCatAuthProvider(ws_url=self._settings.qzone_ws_url)
             self._client = self._build_client(provider)
@@ -4000,11 +4858,52 @@ class QZonePublisher:
 
 
 class OneBotConnection:
-    """与单个 NapCat 反向 WS 连接绑定的动作发送器。"""
+    """与单个 OneBot v11 反向 WS 连接绑定的动作发送器。
+
+    适配器既可以是 NapCat，也可以是 SnowCat（雪猫）—— 两者都是 OneBot v11，
+    报文格式一致；这里只在握手后问一句「你是谁」，方便在日志和 /状态 里确认
+    当前到底连的是哪一个，换适配器时不用猜。
+    """
 
     def __init__(self, websocket: WebSocket) -> None:
         self.websocket = websocket
         self._pending: dict[str, asyncio.Future] = {}
+        self.adapter_label: str = ""
+
+    @staticmethod
+    def format_adapter_label(data: Any) -> str:
+        """把 get_version_info 的返回整理成一行人话（拿不到就给空串）。"""
+        if not isinstance(data, dict):
+            return ""
+        name = str(data.get("app_name") or data.get("appName") or "").strip()
+        version = str(data.get("app_version") or data.get("appVersion") or "").strip()
+        protocol = str(data.get("protocol_version") or "").strip()
+        if not name and not version:
+            return ""
+        parts = [name or "未知适配器"]
+        if version:
+            parts.append(version)
+        if protocol:
+            parts.append(f"协议 {protocol}")
+        return " ".join(parts)
+
+    async def probe_adapter(self, *, timeout: float = 3.0) -> str:
+        """握手后问一次适配器版本；失败不抛，只留一条 debug 日志。"""
+        try:
+            response = await self.call_api("get_version_info", {}, timeout=timeout)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("查询适配器版本失败（不影响使用）：%s", exc)
+            return ""
+        data = response.get("data") if isinstance(response, dict) else None
+        label = self.format_adapter_label(data)
+        if label:
+            self.adapter_label = label
+            logger.info("已连接适配器：%s", label)
+        else:
+            logger.debug("适配器没有返回版本信息：%s", response)
+        return label
 
     async def send_action(self, action: str, params: dict[str, Any], *, echo: str | None = None) -> None:
         """发送 OneBot 动作（不等待响应）。"""
@@ -4054,22 +4953,50 @@ class ConnectionManager:
         self._connections: list[OneBotConnection] = []
 
     def register(self, websocket: WebSocket) -> OneBotConnection:
-        """登记一条连接，供 OneBot 请求与回执按连接路由。"""
+        """登记一条新接入的反向 WS 连接。"""
         connection = OneBotConnection(websocket)
         self._connections.append(connection)
-        logger.info("NapCat 反向 WS 已连接，当前连接数：%d", len(self._connections))
+        logger.info(
+            "OneBot 适配器（NapCat / SnowCat）反向 WS 已连接，当前连接数：%d",
+            len(self._connections),
+        )
         return connection
 
     def unregister(self, connection: OneBotConnection) -> None:
-        """断线时移除连接并释放等待中的回执。"""
+        """注销连接，并把挂在它上面的请求全部失败掉，避免调用方一直等。"""
         if connection in self._connections:
             self._connections.remove(connection)
         connection.fail_pending(ConnectionError("WebSocket 连接已断开"))
-        logger.info("NapCat 反向 WS 已断开，当前连接数：%d", len(self._connections))
+        logger.info(
+            "OneBot 适配器反向 WS 已断开，当前连接数：%d", len(self._connections)
+        )
+
+    def adapter_labels(self) -> list[str]:
+        """当前连接上报过的适配器标识（去重、保序），给 /状态 用。"""
+        labels: list[str] = []
+        for connection in self._connections:
+            label = connection.adapter_label
+            if label and label not in labels:
+                labels.append(label)
+        return labels
 
     def latest(self) -> OneBotConnection | None:
         """返回最近建立的连接：定时器回调时用它回复用户。"""
         return self._connections[-1] if self._connections else None
+
+    async def call_api(
+        self, action: str, params: dict[str, Any] | None = None, *, timeout: float = 10.0
+    ) -> dict[str, Any]:
+        """需要一个**有回包**的动作时用这个（例如 get_stranger_info）。
+
+        send_private_msg 之类发完就走的动作用 send_action 就够了；但「查昵称」
+        必须拿到返回数据，所以走 call_api —— 没有连接时抛 ConnectionError，
+        由调用方决定要不要退化成默认值。
+        """
+        connection = self.latest()
+        if connection is None:
+            raise ConnectionError("没有可用的 OneBot 适配器连接")
+        return await connection.call_api(action, params or {}, timeout=timeout)
 
     @property
     def count(self) -> int:
@@ -4080,7 +5007,7 @@ class ConnectionManager:
         """通过 WebSocket 发送 OneBot v11 的 send_private_msg 动作。"""
         connection = self.latest()
         if connection is None:
-            logger.error("没有可用的 NapCat 连接，消息未送达 user_id=%s", user_id)
+            logger.error("没有可用的 OneBot 适配器连接，消息未送达 user_id=%s", user_id)
             return False
         try:
             await connection.send_action(
@@ -4098,43 +5025,122 @@ class ConnectionManager:
         *,
         name: str = "",
         timeout: float = 60.0,
+        max_bytes: int = 8 * 1024 * 1024,
     ) -> tuple[bool, str]:
         """用 OneBot v11 的 `upload_private_file` 把一个文件发到私聊。
 
         为什么要把「文件」单独做一条动作：审核操作日志是多人多次追加的，
         直接贴在聊天里会很长、也翻不动；发文件才能让人存下来慢慢看。
 
-        参数 file 传的是**服务器本地绝对路径**（NapCat 与机器人在同一台机器上时最稳，
-        也避免把文件塞进 base64 撑爆报文）。name 是对方看到的文件名。
+        传文件的方式是 **base64://**，不是本地路径。原因：适配器可能跑在 Docker
+        容器里（SnowCat 只能这样跑），它和机器人不在同一个文件系统里，给它一个
+        `/opt/campus-wall/data/archive/...` 这样的路径它是打不开的，动作会直接失败。
+        把字节读出来塞进报文，适配器从内存里存盘就没有这个问题。
 
-        返回 (是否成功, 失败原因)；失败原因可以直接回给管理员 —— 「发了没反应」
-        比「发失败，原因是……」难排查得多。
+        base64 会让报文膨胀约 4/3，所以设了 8 MiB 上限：审核日志几 MB 足够，
+        再大就该用 scp 了，别把 WebSocket 撑爆。name 是对方看到的文件名。
         """
         connection = self.latest()
         if connection is None:
-            logger.error("没有可用的 NapCat 连接，文件未送达 user_id=%s", user_id)
-            return False, "机器人与 NapCat 当前没有连接，无法发送文件"
+            logger.error("没有可用的 OneBot 连接，文件未送达 user_id=%s", user_id)
+            return False, "机器人与适配器当前没有连接，无法发送文件"
         resolved = Path(path).resolve()
         if not resolved.is_file():
             return False, f"文件不存在：{resolved}"
-        params: dict[str, Any] = {"user_id": int(user_id), "file": str(resolved)}
-        if name:
-            params["name"] = name
+        try:
+            payload = resolved.read_bytes()
+        except OSError as exc:
+            logger.exception("读取待发送文件失败：%s", resolved)
+            return False, f"读取文件失败：{exc}"
+        size = len(payload)
+        if size > max_bytes:
+            limit_mb = max_bytes // (1024 * 1024)
+            return False, (
+                f"文件有 {size / 1024 / 1024:.1f} MB，超过 {limit_mb} MB 的发送上限；"
+                "请到服务器上直接查看这个文件"
+            )
+        encoded = base64.b64encode(payload).decode("ascii")
+        params: dict[str, Any] = {
+            "user_id": int(user_id),
+            "file": f"base64://{encoded}",
+        }
+        # 带上 name 适配器才按原名落盘；不传 name 时用 `路径.file` 兜底
+        params["name"] = name or resolved.name
         try:
             response = await connection.call_api("upload_private_file", params, timeout=timeout)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.exception("发送私聊文件失败 user_id=%s path=%s", user_id, resolved)
-            return False, f"调用 NapCat 失败：{exc}"
+            return False, f"调用适配器失败：{exc}"
         reason = _onebot_failure_reason(response)
         if reason:
             logger.error(
                 "发送私聊文件被拒绝：user_id=%s path=%s 原因=%s", user_id, resolved, reason
             )
             return False, reason
-        logger.info("已发送私聊文件：user_id=%s path=%s 大小=%d B", user_id, resolved, resolved.stat().st_size)
+        logger.info("已发送私聊文件：user_id=%s path=%s 大小=%d B", user_id, resolved, size)
         return True, ""
+
+    async def send_group_msg(
+        self,
+        group_id: int,
+        message: str | list[dict[str, Any]],
+        *,
+        at_user_id: int = 0,
+    ) -> bool:
+        """在群里发一条消息（管理群用）。
+
+        ``at_user_id`` 非 0 时会在正文前 @ 那个人 —— 群命令的回复都带上 @，
+        否则在刷屏的管理群里根本分不清是在回谁。
+
+        消息既可以是纯字符串，也可以直接给 OneBot 消息段列表（发图片时用）。
+        """
+        connection = self.latest()
+        if connection is None:
+            logger.error("没有可用的 OneBot 适配器连接，群消息未送达 group_id=%s", group_id)
+            return False
+        payload: str | list[dict[str, Any]]
+        if isinstance(message, list):
+            payload = message
+            if at_user_id:
+                payload = [{"type": "at", "data": {"qq": str(int(at_user_id))}}] + payload
+        else:
+            payload = message
+            if at_user_id:
+                payload = f"[CQ:at,qq={int(at_user_id)}] {message}"
+        try:
+            await connection.send_action(
+                "send_group_msg", {"group_id": int(group_id), "message": payload}
+            )
+            return True
+        except Exception:
+            logger.exception("发送群消息失败 group_id=%s", group_id)
+            return False
+
+    async def send_group_image(
+        self, group_id: int, path: str | Path, *, max_bytes: int = 8 * 1024 * 1024
+    ) -> tuple[bool, str]:
+        """把服务器上的一张图发到群里（举报转发管理群用）。
+
+        用 ``base64://`` 而不是本地路径：NapCat 与本程序不在同一台机器、或容器里
+        看不到宿主路径时，本地路径会直接失败；图片本体一般只有几百 KB，走 base64 更稳。
+        """
+        resolved = Path(path).resolve()
+        if not resolved.is_file():
+            return False, f"文件不存在：{resolved}"
+        try:
+            data = resolved.read_bytes()
+        except OSError as exc:
+            return False, f"读取文件失败：{exc}"
+        if len(data) > max_bytes:
+            return False, f"图片过大（{len(data) // 1024} KB），没有转发"
+        encoded = base64.b64encode(data).decode("ascii")
+        segments: list[dict[str, Any]] = [
+            {"type": "image", "data": {"file": f"base64://{encoded}"}}
+        ]
+        ok = await self.send_group_msg(group_id, segments)
+        return ok, "" if ok else "发送群图片失败"
 
 
 # --------------------------------------------------------------------------------------
@@ -4189,6 +5195,13 @@ _DELETE_POST_INTERVAL_SECONDS = 0.5
 # 每个投稿存档目录里那份「审核操作日志」的文件名（全局日志用同一个名字）。
 AUDIT_LOG_FILENAME = "审核操作日志.txt"
 
+# 当前这条命令是从哪儿发来的：None = 私聊；("group", 群号) = 管理群。
+# 用 contextvar 而不是给每个 _cmd_* 加参数：回复渠道只跟「谁在哪儿叫我」有关，
+# 和命令本身的业务逻辑无关，穿参数会把几十个方法签名全污染一遍。
+_REPLY_CONTEXT: contextvars.ContextVar[tuple[str, int] | None] = contextvars.ContextVar(
+    "campuswall_reply_context", default=None
+)
+
 
 class SubmissionManager:
     """按用户维护投稿会话与空闲定时器，并在定时器到期时执行「渲染 → 审核 → 发布」。
@@ -4236,6 +5249,27 @@ class SubmissionManager:
         self._paused_at: float | None = None
         self._paused_by: str = ""
         self._last_pause_notice: dict[int, float] = {}
+        # --- 同时处理投稿的闸门（内存保护，见 Settings.max_concurrent_submissions）---
+        # 每个投稿是一份独立的异步任务，如果放任它们全部同时「解码图片 → 渲染 → 送审」，
+        # 4GB 的小机器会在两三篇带图投稿撞在一起时被 OOM 杀掉（单篇峰值可达数百 MB）。
+        # 这里用「信号量 + FIFO 等待队列」把同时进行的投稿数压到 max_concurrent_submissions：
+        #   * 名额用完时新到的投稿**不丢**，进 _render_queue 排队，由 _wait_for_render_slot 唤醒；
+        #   * 队列是 list 而不是 asyncio.Queue，因为要在 /状态 里看排队情况、也要能按 user_id 取消。
+        self._render_slots = asyncio.Semaphore(max(1, int(settings.max_concurrent_submissions)))
+        self._render_queue: list[tuple[int, asyncio.Future[None]]] = []
+        self._render_running: dict[int, str] = {}   # user_id → 编号，仅用于状态展示
+        # 当前**实际持有**名额的投稿人。Semaphore 本身不记录持有者，而释放名额时必须
+        # 知道是谁跑完了，所以自己维护一份（user_id → 开始渲染的时间戳）。
+        # 谁占着渲染名额：键是「申请名额的那个任务」，不是 user_id ——
+        # 同一个同学可能在上一篇还在渲染时又发来新的投稿（两个任务、同一个 QQ），
+        # 用 user_id 当键会互相覆盖，释放时就可能把别人的名额还回去。
+        self._holding_slot: dict[asyncio.Task[Any], float] = {}
+        # 所有还没结束的投稿任务（空闲计时 + 渲染 + 发布都算）。
+        # 退出时用它判断「谁还在干活」，见 shutdown()。
+        self._tasks: set[asyncio.Task[Any]] = set()
+        # 昵称缓存：适配器在私聊事件里不一定带 sender.nickname（NeroNet 就不带），
+        # 那时用 get_stranger_info 补一次，避免截图抬头变成「QQ 123456」。
+        self._nickname_cache: dict[int, str] = {}
         # 说明：定时放送队列（_queue）、加急（_express_users）与调度任务（_dispatch_task）
         # 已随「攒稿统一放送」功能一起删除 —— 现在空闲超时后直接渲染并发布。
         self._load_pause_state()
@@ -4427,10 +5461,14 @@ class SubmissionManager:
         self._paused_by = str(operator) if self._paused else ""
         self._save_pause_state()
         if self._paused:
+            cancelled = self.discard_sessions()
+            # 等待渲染名额的投稿也要一起取消，否则暂停后它们还会被唤醒去渲染
+            queued = self.cancel_render_queue()
             logger.warning(
-                "已暂停账号活动：操作人=%s 取消等待中的投稿=%d 个",
+                "已暂停账号活动：操作人=%s 取消等待中的投稿=%d 个，退出渲染队列=%d 个",
                 operator or "未知",
-                self.discard_sessions(),
+                cancelled,
+                queued,
             )
         else:
             logger.warning("已恢复账号活动：操作人=%s", operator or "未知")
@@ -4443,7 +5481,12 @@ class SubmissionManager:
             lines = [f"状态：已暂停（{when}，操作人 {self._paused_by or '未知'}）"]
         else:
             lines = ["状态：运行中"]
-        lines.append(f"NapCat 连接：{self.connections.count} 个")
+        lines.append(f"适配器连接：{self.connections.count} 个（NapCat / SnowCat）")
+        labels = self.connections.adapter_labels()
+        if labels:
+            lines.append(f"适配器：{'；'.join(labels)}")
+        elif self.connections.count:
+            lines.append("适配器：已连接，但没上报版本信息")
         pending = sorted(self.sessions)
         if pending:
             shown = "、".join(str(uid) for uid in pending[:10])
@@ -4452,6 +5495,21 @@ class SubmissionManager:
                          f"{self.settings.idle_timeout_seconds / 60:.0f} 分钟开始渲染）")
         else:
             lines.append("等待发布：0 个")
+        # 并发闸门：让管理员一眼看出「是不是卡住了」还是「只是名额占满在排队」
+        gate = self._render_queue_snapshot()
+        running = len(gate["running"])
+        queued = len(gate["queued"])
+        limit = gate["limit"]
+        detail = f"（上限 {limit} 篇）"
+        if gate["running"]:
+            shown = "、".join(
+                f"{uid}={code}" for uid, code in list(gate["running"].items())[:5]
+            )
+            detail = f"（上限 {limit} 篇，正在渲染：{shown}）"
+        lines.append(f"正在渲染：{running} 篇{detail}")
+        lines.append(
+            f"渲染排队：{queued} 篇" if queued else "渲染排队：0 篇（没有积压）"
+        )
         lines.append(
             f"所有者：{len(owner_ids(self.settings))} 人"
             f"　管理员：{len(admin_ids(self.settings))} 人"
@@ -4575,6 +5633,8 @@ class SubmissionManager:
             reply = await self.describe_status()
         elif action == "delete":
             reply = await self._cmd_delete(user_id, argument)
+        elif action == "recall":
+            reply = await self._cmd_recall(user_id, argument)
         elif action == "who":
             reply = await self._cmd_who(user_id, argument)
         elif action == "blacklist_user":
@@ -4734,6 +5794,157 @@ class SubmissionManager:
             f"理由已记入审核操作日志：{reason}"
         )
 
+    async def _cmd_recall(self, operator_id: int, argument: str) -> str:
+        """撤回：把「刚发出去、还来得及」的投稿从空间收回。
+
+        与「删帖」的区别是**时间窗**：撤回只对发布后 `RECALL_WINDOW_HOURS`（默认 24 小时）
+        内的投稿生效，超过就让人走删帖 —— 这条限制是需求明确要求的
+        （发了一天以上的内容不再允许悄悄收回，避免"事后改口"）。
+        理由可写可不写；不写就记成「撤回」。
+        """
+        prefix = command_prefix_of(self.settings)
+        marker, reason = self._split_marker_reason(argument)
+        if not marker:
+            return (
+                f"用法：{prefix}撤回 <编号 或 投稿时间> [理由]\n"
+                f"例如：{prefix}撤回 K7F2M 时间写错了"
+            )
+        reason = reason or "撤回（未写理由）"
+        row, error = await self._locate_submission(marker)
+        if row is None:
+            return f"用法：{prefix}撤回 <编号 或 投稿时间> [理由]\n{error}"
+        submission_id = int(row["id"])
+        value = marker.strip()
+        status = str(row.get("status") or "")
+        tid = str(row.get("qzone_tid") or "").strip()
+        actor = role_label(self.settings, operator_id)
+        if status == "deleted":
+            return f"投稿 #{submission_id}（{value}）已经被删/撤回了，无需重复操作。"
+        if status != "published" or not tid:
+            # 没发出去的东西谈不上「撤回」——直接说清楚当前状态，别让管理员以为操作成功了
+            await self.database.update_submission(
+                submission_id,
+                status="deleted",
+                reason=f"{actor} {operator_id} 撤回（该投稿未成功发布，直接作废）：{reason}",
+            )
+            self._audit_submission(
+                row,
+                f"撤回（该投稿未成功发布，直接作废）：操作人 {actor} QQ {operator_id}"
+                f"｜理由：{reason}｜原状态：{status}",
+            )
+            return (
+                f"投稿 #{submission_id}（{value}）当前状态是「{status}」，并不在空间里，"
+                "已直接作废，没有需要撤回的内容。"
+            )
+
+        # 时间窗判定：优先用真正发布成功的时刻，老记录没有这一列就退回 created_at
+        published_raw = str(row.get("published_at") or row.get("created_at") or "")
+        published_at = _parse_db_time(published_raw)
+        window_hours = max(0.0, float(self.settings.recall_window_hours))
+        if published_at is not None and window_hours > 0:
+            age_hours = (_utc_now() - published_at).total_seconds() / 3600.0
+            if age_hours > window_hours:
+                return (
+                    f"投稿 #{submission_id}（{value}）发布于 {format_log_time(self.settings, published_at.timestamp())}，"
+                    f"已经超过 {window_hours:g} 小时的撤回时限（已过 {age_hours:.1f} 小时）。\n"
+                    f"要处理这条请改用删稿：{prefix}删帖 {value} <理由>"
+                )
+
+        try:
+            await self.publisher.delete_post(tid)
+        except Exception as exc:
+            self._audit_submission(
+                row,
+                f"撤回失败：操作人 {actor} QQ {operator_id}｜理由：{reason}｜原因：{exc}",
+            )
+            logger.error(
+                "撤回失败：id=%s tid=%s 操作人=%s 原因=%s", submission_id, tid, operator_id, exc
+            )
+            return (
+                f"撤回投稿 #{submission_id}（{value}）失败：{exc}\n"
+                f"空间里的那条还在，可稍后重试；反复失败请用 {prefix}状态 看服务是否正常。"
+            )
+        await self.database.update_submission(
+            submission_id, status="deleted", reason=f"{actor} {operator_id} 撤回：{reason}"
+        )
+        self._audit_submission(
+            row,
+            f"撤回成功：操作人 {actor} QQ {operator_id}｜理由：{reason}｜tid={tid}"
+            f"｜发布时刻：{published_raw}",
+        )
+        logger.warning(
+            "撤回成功：id=%s tid=%s 操作人=%s 理由=%s", submission_id, tid, operator_id, reason
+        )
+        return (
+            f"已撤回投稿 #{submission_id}（{value}）对应的说说。\n"
+            "作者没有被拉黑，他的其它投稿不受影响；这条记录已标记为删除。\n"
+            f"理由已记入审核操作日志：{reason}"
+        )
+
+    async def _cmd_report(self, reporter_id: int, argument: str) -> str:
+        """举报 / 反馈：把用户的话（带上投稿截图）转发到管理群。
+
+        这是**普通用户**能用的唯一命令 —— 它不动数据库、不删东西，
+        只是一个「把话递到人手里」的通道，所以不需要任何权限。
+        """
+        prefix = command_prefix_of(self.settings)
+        text = str(argument or "").strip()
+        if not text:
+            return (
+                f"用法：{prefix}举报 <编号> <说明>  或  {prefix}反馈 <想说的话>\n"
+                "例如：/举报 K7F2M 这条挂了我同学的名字\n"
+                "         /反馈 希望晚上十点后不要再发了"
+            )
+
+        marker = ""
+        detail = text
+        # 第一个词像编号（字母数字且不含中文）就当编号用，剩下的算说明
+        head, _, rest = text.partition(" ")
+        if head and re.fullmatch(r"[0-9A-Za-z\-]{3,}", head):
+            marker = head
+            detail = rest.strip()
+
+        if not self.settings.staff_group_id:
+            # 没配管理群就别假装收到了：告诉用户该去找谁
+            contacts = "、".join(str(q) for q in self.settings.support_contact_qq if str(q).strip())
+            return f"管理员暂时没有开通在线反馈通道。可以直接私聊管理员{('：' + contacts) if contacts else ''}。"
+
+        title = f"【举报】来自 QQ {reporter_id}" if marker else f"【反馈】来自 QQ {reporter_id}"
+        lines = [title]
+        screenshot_path: Path | None = None
+        if marker:
+            row, error = await self._locate_submission(marker)
+            if row is None:
+                lines.append(f"编号：{marker}（{error}）")
+            else:
+                lines.extend(
+                    [
+                        f"编号：{self.safe_code(row.get('display_code'))}",
+                        f"投稿时间：{row.get('display_time') or '（未记录）'}",
+                        f"投稿人：QQ {row.get('user_id')}",
+                        f"当前状态：{row.get('status')}",
+                    ]
+                )
+                images = _parse_images_column(row.get("images"))
+                if images:
+                    candidate = Path(str(images[0]))
+                    if candidate.is_file():
+                        screenshot_path = candidate
+                self._audit_global(
+                    f"收到举报：举报人 QQ {reporter_id}｜编号 {self.safe_code(row.get('display_code'))}"
+                    f"｜投稿人 QQ {row.get('user_id')}｜说明：{detail[:200]}"
+                )
+        lines.append(f"说明：{detail}")
+        delivered = await self._notify_staff_group("\n".join(lines))
+        if delivered and screenshot_path is not None:
+            await self.connections.send_group_image(
+                int(self.settings.staff_group_id), screenshot_path
+            )
+        if delivered:
+            return "已收到，已经转给管理员了，谢谢你。\n处理结果会由管理员跟进，不用重复提交。"
+        contacts = "、".join(str(q) for q in self.settings.support_contact_qq if str(q).strip())
+        return f"这条没能送到管理群（可能机器人暂时离线）。可以直接私聊管理员{('：' + contacts) if contacts else ''}。"
+
     async def _cmd_who(self, operator_id: int, marker: str) -> str:
         """查作者：看某条投稿是谁发的 —— 匿名投稿同样能查到（这正是它的用途）。
 
@@ -4869,12 +6080,24 @@ class SubmissionManager:
             f"提前解封用 {prefix}解封 {target}"
         )
 
-    async def _maybe_auto_ban(self, user_id: int, reason: str) -> bool:
+    async def _maybe_auto_ban(self, user_id: int, reason: str, *, category: str = "") -> bool:
         """被拒次数达到阈值就限期封禁；返回是否真的封了。
 
         只统计「审核判为违规」（rejected），不统计「审核服务不可用」（failed）——
         后者不是用户的错，不能因此封人。
+
+        另外两类**永远不计入**违规次数：
+          * privacy：隐私判定本来就容易误伤（公开自己信息、写同学全名的人
+            并没有恶意），封人只会把人吓走；
+          * crisis：疑似心理危机的投稿需要的是关心，不是惩罚 —— 哪怕模型判错、
+            真有人借这个逃避审核，也不该用封号去回应。
         """
+        normalized = str(category or "").strip().lower()
+        if normalized in {"privacy", "crisis"}:
+            logger.info(
+                "本次拒绝不计入自动封禁：user_id=%s 类别=%s 原因=%s", user_id, normalized, reason
+            )
+            return False
         strikes = int(self.settings.auto_ban_strikes)
         if strikes <= 0:
             return False
@@ -5307,8 +6530,7 @@ class SubmissionManager:
             return (
                 f"日志文件发送失败：{reason}\n"
                 f"文件在服务器上：{path}\n"
-                "常见原因：NapCat 与机器人不是同一台机器（upload_private_file 要求能读到这个路径）、"
-                "或对方不是好友。"
+                "常见原因：适配器没连上、文件超过 8 MB 上限、或对方不是好友。"
             )
         logger.warning("已发送审核操作日志：user_id=%s path=%s", operator_id, path)
         return f"已把{label}的文件发给你了（{path.name}，{path.stat().st_size} 字节）。"
@@ -5522,6 +6744,37 @@ class SubmissionManager:
 
     # ---------------- 会话入口 ----------------
 
+    async def _resolve_nickname(self, user_id: int) -> str:
+        """补齐用户昵称：事件里没带就向适配器查一次（get_stranger_info），并缓存。
+
+        为什么要这一步：截图抬头要显示「昵称」，而 OneBot v11 的私聊事件里
+        `sender.nickname` 属于可选字段 —— NeroNet 就不带，于是抬头会退化成
+        「QQ 123456789」，看着像机器人自己发的。这里补一次查询就能还原。
+        查询失败不阻断投稿（昵称只是装饰），且每个用户只查一次。
+        """
+        cached = self._nickname_cache.get(user_id)
+        if cached:
+            return cached
+        try:
+            response = await self.connections.call_api(
+                "get_stranger_info", {"user_id": int(user_id), "no_cache": False}, timeout=8.0
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("查询用户昵称失败（不影响投稿）：user_id=%s %s", user_id, exc)
+            return ""
+        data = response.get("data") if isinstance(response, dict) else None
+        nickname = ""
+        if isinstance(data, dict):
+            nickname = str(data.get("nickname") or data.get("card") or "").strip()
+        if not nickname or nickname == str(user_id):
+            logger.debug("适配器没有返回可用昵称：user_id=%s data=%s", user_id, data)
+            return ""
+        self._nickname_cache[user_id] = nickname
+        logger.info("已从适配器取到昵称：user_id=%s 昵称=%s", user_id, nickname)
+        return nickname
+
     async def handle_private_message(self, event: dict[str, Any]) -> None:
         """处理私聊消息：过滤推广 → 追加到会话 → 重置空闲定时器。"""
         user_id = int(event.get("user_id") or 0)
@@ -5540,12 +6793,21 @@ class SubmissionManager:
         if looks_like_command(full_text, self.settings):
             if is_staff(self.settings, user_id):
                 await self._run_admin_command(user_id, full_text)
-            else:
-                logger.warning(
-                    "白名单外的用户尝试执行命令，已忽略：user_id=%s 内容=%r",
-                    user_id,
-                    full_text[:40],
-                )
+                return
+
+        # 举报 / 反馈：所有人都能用（包括被拉黑、暂停期间的人）——
+        # 它的作用就是「把话递到管理员手里」，挡住它只会让问题烂在原地。
+        report = parse_report_command(full_text, self.settings)
+        if report is not None:
+            await self._notify(user_id, await self._cmd_report(user_id, report))
+            return
+
+        if looks_like_command(full_text, self.settings):
+            logger.warning(
+                "白名单外的用户尝试执行命令，已忽略：user_id=%s 内容=%r",
+                user_id,
+                full_text[:40],
+            )
             return
 
         # 被拉黑的人：不收稿、不发布（给一次提示，免得他反复发）
@@ -5587,8 +6849,13 @@ class SubmissionManager:
         sender = event.get("sender") or {}
         if isinstance(sender, dict):
             nickname = str(sender.get("card") or sender.get("nickname") or "").strip()
-            if nickname:
+            # 有的适配器把「昵称」填成 QQ 号本身，这种等于没给，仍要去问一次
+            if nickname and nickname != str(user_id):
                 session.nickname = nickname
+        if not session.nickname:
+            resolved = await self._resolve_nickname(user_id)
+            if resolved:
+                session.nickname = resolved
 
         segments, dropped_photos, dropped_stickers = self._apply_image_cap(session, segments)
         if dropped_photos or dropped_stickers:
@@ -5603,6 +6870,73 @@ class SubmissionManager:
         session.messages.extend(segments)
         session.updated_at = time.time()
         await self._arm_timer(user_id)
+
+    async def handle_group_message(self, event: dict[str, Any]) -> None:
+        """处理**管理群**里的消息：只认 @机器人 的管理命令，其余一概不管。
+
+        为什么单独一个入口而不是复用私聊：群里说话的人多、消息量大，
+        只有「@我 + 命令」才是给机器人下的指令；把整群消息当投稿收下来，
+        等于让群里每句话都进审核流水线（既费钱又容易误发）。
+
+        回复统一用 `_REPLY_CONTEXT` 打标记 → `_notify` 会发回群里并 @ 提问的人，
+        所以管理员在群里看到的是「@他：已撤回投稿 #12」这样的对话感。
+        """
+        settings = self.settings
+        group_id = int(event.get("group_id") or 0)
+        staff_group = int(settings.staff_group_id)
+        if group_id <= 0 or staff_group <= 0 or group_id != staff_group:
+            # 不是配置的管理群：直接忽略（不记录日志，避免别的群刷日志）
+            return
+        user_id = int(event.get("user_id") or 0)
+        self_id = int(event.get("self_id") or 0)
+        if user_id <= 0 or user_id == self_id:
+            return
+
+        raw = event.get("message")
+        text_parts: list[str] = []
+        mentioned_bot = False
+        if isinstance(raw, list):
+            for segment in raw:
+                if not isinstance(segment, dict):
+                    continue
+                seg_type = str(segment.get("type") or "")
+                data = segment.get("data") or {}
+                if seg_type == "at":
+                    if self_id and str(data.get("qq")) == str(self_id):
+                        mentioned_bot = True
+                    continue
+                if seg_type == "text":
+                    text_parts.append(str(data.get("text") or ""))
+        elif isinstance(raw, str):
+            mentioned_bot = f"[CQ:at,qq={self_id}]" in raw if self_id else False
+            text_parts.append(re.sub(r"\[CQ:at,qq=\d+\]", " ", raw))
+        text = "".join(text_parts).strip()
+
+        prefix = command_prefix_of(settings)
+        if settings.group_require_prefix and not text.startswith(prefix):
+            # 配置要求必须带前缀时，@ 了也要带前缀才认
+            return
+        body = text[len(prefix):].strip() if text.startswith(prefix) else text
+        first = body.split(maxsplit=1)[0].strip().lower() if body else ""
+        has_prefix = text.startswith(prefix)
+        if not (has_prefix or first in _ADMIN_COMMAND_ALIASES or mentioned_bot):
+            # 群里闲聊：不回应
+            return
+        if not first:
+            return
+
+        # 群里没带前缀的写法（「删帖 K7F2M 理由」）补上前缀，交给同一套解析器
+        command_text = text if has_prefix else f"{prefix}{body}"
+        if parse_admin_command(command_text, settings) is None:
+            # 不像已知命令：群里不回（避免把机器人在群里做成对话机器人）
+            logger.debug("管理群消息不是已知命令，已忽略：group=%s user=%s", group_id, user_id)
+            return
+
+        token = _REPLY_CONTEXT.set(("group", group_id))
+        try:
+            await self._run_admin_command(user_id, command_text)
+        finally:
+            _REPLY_CONTEXT.reset(token)
 
     def _apply_image_cap(
         self, session: SubmissionSession, segments: list[CollectedMessage]
@@ -5783,30 +7117,320 @@ class SubmissionManager:
         if session is None:
             return
         self._cancel_timer(session)
-        session.timer = asyncio.create_task(self._idle_then_publish(user_id))
+        task = asyncio.create_task(self._idle_then_publish(user_id))
+        session.timer = task
+        # 记到 _tasks 里：进程退出时（shutdown）要靠它找到「正在跑」的投稿，
+        # 给它们一个跑完的窗口，而不是一律砍掉。
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
     async def _idle_then_publish(self, user_id: int) -> None:
-        """空闲计时到期：投稿人「发完了」→ **立刻开始渲染**并结束本次投稿。
+        """空闲计时到期：投稿人「发完了」→ 排队等名额 → 渲染并结束本次投稿。
 
-        需求：「每个投稿都是在最后一条消息发送的一分钟后开始渲染，并结束本次投稿」。
-        因此这里不再排队、不再等整点：睡满 idle_timeout_seconds 直接走 publish_session()，
-        发布流程内部会 pop 掉会话，本次投稿就此结束（新消息会开启新的一次）。
+        需求两条，按此顺序生效：
+        1) 「每个投稿都是在最后一条消息发送的一分钟后开始渲染」——
+           这里睡满 idle_timeout_seconds（默认 60 秒）才往下走；
+        2) 「一段时间内处理的投稿上限为两条，超过了就先排队」——
+           名额被别的投稿占着时，本任务在 _wait_for_render_slot 里继续等，
+           **等待时间不计入那 1 分钟**，所以高峰时用户的等待会超过 1 分钟，这是预期的。
+        排队不会丢投稿：拿到名额后照常走 publish_session()（内部 pop 掉会话，本次投稿就此结束）。
         """
         try:
             await asyncio.sleep(self.settings.idle_timeout_seconds)
             logger.info(
-                "最后一条消息后已静默 %.0f 秒，开始渲染本次投稿：user_id=%s",
+                "最后一条消息后已静默 %.0f 秒，准备渲染本次投稿：user_id=%s",
                 self.settings.idle_timeout_seconds,
                 user_id,
             )
-            await self.publish_session(user_id)
+            # 并发闸门：名额满了就排队（可能等很久），拿到名额才真正开始渲染。
+            acquired = await self._wait_for_render_slot(user_id)
+            if not acquired:
+                # 排队期间被取消（有新消息 / 账号被暂停）→ 会话还在，交给新定时器处理
+                logger.info("本次投稿在排队期间被取消，未渲染：user_id=%s", user_id)
+                return
+            try:
+                await self.publish_session(user_id)
+            finally:
+                self._release_render_slot(user_id)
         except asyncio.CancelledError:
             raise  # 有新消息 → 定时器被取消，属正常路径
         except Exception:
             logger.exception("投稿渲染/发布流程异常：user_id=%s", user_id)
             await self._notify(user_id, "投稿处理失败，请稍后重新发送或联系管理员。")
 
+    # ---------------- 并发闸门（把同时渲染的投稿数压到上限内）----------------
+
+    def _render_slot_waiting(self, user_id: int) -> int:
+        """该用户在队列里的排位（1 开始）；不在队列里返回 0。仅用于提示文案。"""
+        for index, (queued_id, _future) in enumerate(self._render_queue, start=1):
+            if queued_id == user_id:
+                return index
+        return 0
+
+    def _render_queue_snapshot(self) -> dict[str, Any]:
+        """给 /状态 用：当前在渲染谁、队列里排了谁。"""
+        return {
+            "running": dict(self._render_running),
+            "queued": [queued_id for queued_id, _future in self._render_queue],
+            "limit": max(1, int(self.settings.max_concurrent_submissions)),
+        }
+
+    async def _wait_for_render_slot(self, user_id: int) -> bool:
+        """申请一个渲染名额；名额满则排队等待，拿到返回 True。
+
+        实现要点（为什么不用 `async with self._render_slots`）：
+        * `asyncio.Semaphore` 的等待是**无序**的，而这里要求「先到先渲染」，
+          否则后到的投稿可能插队、让先来的人一直等 —— 所以要自己维护 FIFO 队列；
+        * 信号量只在「队列为空」时直接抢（`locked()` 判断 + 立即 acquire），
+          否则一律排队，由 `_release_render_slot` 按顺序唤醒。
+        返回 False 表示等待期间被取消（有新消息），调用方应放弃本次渲染。
+        """
+        # 快路径：没人排队且有名额 → 立刻开始，不必进队列（常见情况，无额外延迟）。
+        if not self._render_queue and not self._render_slots.locked():
+            await self._render_slots.acquire()
+            self._mark_slot_holder(user_id)
+            return True
+
+        loop = asyncio.get_running_loop()
+        waiter: asyncio.Future[None] = loop.create_future()
+        self._render_queue.append((user_id, waiter))
+        position = len(self._render_queue)
+        logger.info(
+            "渲染名额已满（上限 %d），投稿进入排队：user_id=%s 前方 %d 篇",
+            max(1, int(self.settings.max_concurrent_submissions)),
+            user_id,
+            position - 1,
+        )
+        try:
+            # 等太久就知会一声：用户看不到进度会以为投稿丢了，但**不打断等待**。
+            notice = max(0.0, float(self.settings.queue_notice_seconds))
+            if notice > 0:
+                done, _pending = await asyncio.wait({waiter}, timeout=notice)
+                if not done:
+                    ahead = max(0, self._render_slot_waiting(user_id) - 1)
+                    logger.info(
+                        "投稿排队中：user_id=%s 前方 %d 篇（已等 %.0f 秒）",
+                        user_id,
+                        ahead,
+                        notice,
+                    )
+                    await self._notify(
+                        user_id,
+                        "现在同时处理中的投稿已满，你这篇排在队列里，"
+                        f"前面还有 {ahead} 篇。\n"
+                        "轮到它会自动继续渲染并发布，不用重新发送；"
+                        "若很久没动静可联系管理员。",
+                    )
+            await waiter
+        except asyncio.CancelledError:
+            # 被取消（有新消息把定时器取消了）：把自己从队列里摘干净再向上抛
+            self._drop_from_render_queue(user_id, waiter)
+            raise
+        # 名额是 `_release_render_slot` 转让过来的，这里补登记
+        self._mark_slot_holder(user_id)
+        return True
+
+    def _mark_slot_holder(self, user_id: int) -> None:
+        """登记「当前任务占着一个渲染名额」（释放时按任务对账，见 _release_render_slot）。"""
+        task = asyncio.current_task()
+        if task is not None:
+            self._holding_slot[task] = time.monotonic()
+        self._render_running[user_id] = self._code_for_status(user_id)
+
+    def _drop_from_render_queue(
+        self, user_id: int, waiter: asyncio.Future[None] | None = None
+    ) -> bool:
+        """把某个用户从等待队列里摘掉（取消排队）。返回是否真的摘掉了。"""
+        for index, (queued_id, future) in enumerate(self._render_queue):
+            if queued_id == user_id and (waiter is None or future is waiter):
+                self._render_queue.pop(index)
+                if not future.done():
+                    future.cancel()
+                return True
+        return False
+
+    def _release_render_slot(self, user_id: int) -> None:
+        """释放某个投稿占着的渲染名额：优先叫醒队首，没人排队才把信号量还回去。
+
+        必须与 `_wait_for_render_slot` 成对出现（`publish_session` 的 finally 里调用），
+        否则名额会泄漏 —— 泄漏几篇之后所有投稿都会永远排队。
+        `user_id` 只用于日志；对账用的是「当前任务」：
+        同一个同学可能同时有两篇投稿任务，靠 user_id 判断不出该还哪一个名额。
+        返回时若发现当前任务根本没占过名额，就什么都不做 —— 宁可少还，
+        也不能多还一次（多还会让并发数超过上限）。
+        """
+        task = asyncio.current_task()
+        started = self._holding_slot.pop(task, None) if task is not None else None
+        self._render_running.pop(user_id, None)
+        if started is None:
+            # 没占过名额（例如排队时就被取消）—— 什么都不用还，避免多还一次
+            logger.debug("释放渲染名额时未找到持有记录：user_id=%s", user_id)
+            return
+        while self._render_queue:
+            queued_id, waiter = self._render_queue.pop(0)
+            if waiter.done():          # 已被取消的排队者：跳过，继续找下一个
+                continue
+            # 名额直接「转让」给队首：不还信号量，避免别人插队。
+            # 注意这里**不**动 self._render_slots —— 名额从头到尾没有回到池子里。
+            waiter.set_result(None)
+            logger.info(
+                "渲染名额交给队首：user_id=%s 剩余排队 %d", queued_id, len(self._render_queue)
+            )
+            return
+        if started is not None:
+            self._render_slots.release()
+
+    def _code_for_status(self, user_id: int) -> str:
+        """状态展示用的小标签：能拿到编号就给编号，否则给个占位。"""
+        session = self.sessions.get(user_id)
+        code = getattr(session, "submission_code", "") if session is not None else ""
+        return str(code or "…")
+
+    def cancel_render_queue(self) -> int:
+        """清空等待队列（暂停 / 关闭服务时用），返回被取消的投稿数。
+
+        注意：**不**动正在渲染的投稿 —— 那些已经跑了一半，强行中断只会留下半成品文件；
+        它们会自然跑完，只是不再有新的投稿进来。
+        """
+        waiting = len(self._render_queue)
+        for _queued_id, waiter in self._render_queue:
+            if not waiter.done():
+                waiter.cancel()
+        self._render_queue.clear()
+        self._render_running.clear()
+        if waiting:
+            logger.warning("已清空渲染等待队列：取消 %d 篇排队中的投稿", waiting)
+        return waiting
+
     # ---------------- 发布流程 ----------------
+
+    # ---------------- 心理危机：拦截、关怀、保密上报 ----------------
+
+    async def _notify_staff_group(self, message: str, *, at_user_id: int = 0) -> bool:
+        """把一条通知发到管理群；没配置群就只记日志（绝不能因为它抛异常阻断主流程）。"""
+        group_id = int(self.settings.staff_group_id or 0)
+        if group_id <= 0:
+            logger.warning(
+                "未配置 STAFF_GROUP_ID，这条群通知没发出去：%s", message.splitlines()[0][:80]
+            )
+            return False
+        return await self.connections.send_group_msg(group_id, message, at_user_id=at_user_id)
+
+    async def _handle_crisis_submission(
+        self,
+        session: SubmissionSession,
+        user_id: int,
+        text: str,
+        *,
+        source: str,
+        existing_id: int | None = None,
+        code: str = "",
+    ) -> None:
+        """疑似心理危机投稿：不渲染、不送审、不发布，改为关怀 + 保密上报。
+
+        为什么要单独一条路径：这类内容不是「违规」，删了、拒绝了都不对 ——
+        投稿人需要的是有人接住他。所以：
+          * 回一段关怀话术 + 可拨打的求助电话（不评判、不说教）；
+          * 内容不进公开截图、不进空间，只在数据库与管理员私聊里留痕；
+          * **只发管理员私聊**（CRISIS_OWNER_QQ），不发管理群 —— 群里可能有好几个
+            学生干部，心理状态属于最敏感的个人信息，越少人看到越好。
+        """
+        # code 由调用方传入（审核路径已经生成过编号并写进了数据库），
+        # 这里再生成一个会让「库里记的编号」和「上报里说的编号」对不上。
+        submission_code = code or generate_submission_code()
+        display_time = format_submission_time(self.settings, session.updated_at)
+        logger.warning(
+            "疑似心理危机投稿，已拦截且不发布：user_id=%s 编号=%s 依据=%s 段数=%d",
+            user_id,
+            submission_code,
+            source,
+            len(session.messages),
+        )
+        # 1) 先回关怀话术：哪怕后面入库/上报失败，用户也已经先收到了该看到的话。
+        #    分两条发：号码是「现在就能用」的，长文是「坐下来读」的。
+        pieces = crisis_care_messages(self.settings)
+        for index, piece in enumerate(pieces):
+            await self._notify(user_id, piece)
+            if index + 1 < len(pieces):
+                # 两条之间留一点间隔：QQ 连发两条消息太快时容易合并/刷屏
+                await asyncio.sleep(0.8)
+
+        # 2) 落库留痕（status="crisis" 与正常投稿区分开，不会被当成已发布/已删除）
+        #    existing_id 不为空表示调用方已经写过一行（审核判 crisis 的那条路径，
+        #    它要顺带存下截图与原图），这里就不再重复插入 —— 否则一次危机会留下两条记录。
+        submission_id = int(existing_id or 0)
+        if not submission_id:
+            try:
+                submission_id = await self.database.insert_submission(
+                    user_id=user_id,
+                    content=text,
+                    images=[],
+                    status="crisis",
+                    risk_level="high",
+                    reason=f"疑似自我伤害倾向（依据：{source}）：未发布，已按保密流程转人工",
+                    display_code=submission_code,
+                    display_time=display_time,
+                )
+            except Exception:
+                logger.exception(
+                    "心理危机投稿入库失败：user_id=%s 编号=%s", user_id, submission_code
+                )
+
+        row = {"id": submission_id, "display_code": submission_code, "user_id": user_id}
+        self._audit_submission(
+            row,
+            f"疑似心理危机投稿（依据：{source}）：未渲染、未送审、未发布；"
+            "已私聊关怀投稿人，并把原文上报所有者",
+        )
+
+        # 3) 上报：只发管理员/所有者**私聊**，绝不发管理群。
+        #    管理群里可能有好几个学生干部，心理状态是最敏感的个人信息 ——
+        #    知道的人越少越好，所以这里连「事件通知」都不往群里发。
+        alert = (
+            f"【需要关注】疑似心理危机投稿\n"
+            f"编号：{submission_code}\n"
+            f"投稿人 QQ：{user_id}\n"
+            f"依据：{source}\n"
+            f"时间：{display_time}\n"
+            "这条没有发布、没有渲染，已在数据库标记为 crisis。\n"
+            "建议尽快私下联系（不要在大群里说这件事）。\n"
+            "——以下是原文——\n"
+            f"{text[:1500]}"
+        )
+        recipients = self._crisis_recipients()
+        if not recipients:
+            logger.error(
+                "疑似心理危机投稿没有任何可通知的管理员（CRISIS_OWNER_QQ 为空）：编号=%s user_id=%s",
+                submission_code,
+                user_id,
+            )
+        for owner_id in recipients:
+            delivered = await self.connections.send_private_msg(owner_id, alert)
+            self._audit_global(
+                f"心理危机上报：编号 {submission_code} 已私聊管理员 {owner_id}"
+                f"（{'成功' if delivered else '未送达'}）"
+            )
+
+    def _crisis_recipients(self) -> list[int]:
+        """危机上报的私聊名单：CRISIS_OWNER_QQ 优先，没配就退到所有者/管理员名单。"""
+        candidates: list[str] = [str(item) for item in self.settings.crisis_owner_qq]
+        if not any(str(item).strip() for item in candidates):
+            candidates = [
+                *self.settings.owner_whitelist,
+                *self.settings.admin_whitelist,
+            ]
+        seen: set[int] = set()
+        result: list[int] = []
+        for item in candidates:
+            try:
+                value = int(str(item).strip())
+            except (TypeError, ValueError):
+                continue
+            if value <= 0 or value in seen:
+                continue
+            seen.add(value)
+            result.append(value)
+        return result
 
     async def publish_session(
         self, user_id: int, session: SubmissionSession | None = None
@@ -5852,11 +7476,19 @@ class SubmissionManager:
             "开" if badge_bytes else "关",
         )
 
+        # 0) 心理危机统一由审核模型判定（见下面 category=crisis 分支）。
+        #    关键词表不再在渲染前抢先拦截：「想死你了」「笑死了」这类要靠语境才分得清，
+        #    判定点只留一个，行为也好解释。关键词表只在「审核服务不可用」时兜底，
+        #    见下面 except ModerationUnavailable 分支。
+
         # 1) 生成合并截图
         # 先定下「编号」与「投稿时间」：这两个值是管理员日后从截图里反查投稿人的唯一依据，
         # 所以必须与截图里真实渲染出来的字符串**完全一致**（不能用两次不同的时间）。
         submission_code = generate_submission_code()
-        display_time = format_submission_time(self.settings)
+        # 截图上的「投稿时间」要取**最后一条消息**的时刻（= 投稿人真正写完的时间），
+        # 而不是开始渲染的时刻：排队的投稿会晚 1 分钟以上才渲染，用渲染时刻会让
+        # 管理员按时间反查时对不上（用户也会觉得「这时间不对」）。
+        display_time = format_submission_time(self.settings, session.updated_at)
         screenshot_started = time.perf_counter()
         # 逐张记录「哪张图没读进来、为什么」——「图片没能读取成功」这句太笼统，
         # 用户按它根本不知道该改什么（重发？少发？换格式？）。
@@ -6035,6 +7667,30 @@ class SubmissionManager:
                 time.perf_counter() - moderation_started,
                 exc,
             )
+            # 模型不可用时关键词表顶上：宁可多发一条关怀，也不能让疑似求助的投稿
+            # 只收到一句「审核服务暂时不可用」。
+            crisis_hit = crisis_keyword_hit(text, self.settings.crisis_keywords)
+            if crisis_hit:
+                logger.warning(
+                    "审核不可用，按关键词兜底判定为心理危机：user_id=%s 关键词=%s",
+                    user_id,
+                    crisis_hit,
+                )
+                crisis_id = await self.database.insert_submission(
+                    user_id=user_id, content=text, images=[str(screenshot), *originals],
+                    status="crisis", risk_level="high",
+                    reason=f"审核不可用，关键词兜底：{crisis_hit}",
+                    display_code=submission_code, display_time=display_time,
+                )
+                await self._handle_crisis_submission(
+                    session,
+                    user_id,
+                    text,
+                    source=f"关键词兜底「{crisis_hit}」",
+                    existing_id=crisis_id,
+                    code=submission_code,
+                )
+                return {"status": "crisis", "category": "crisis"}
             await self.database.insert_submission(
                 user_id=user_id, content=text, images=[str(screenshot)], status="failed",
                 risk_level=None, reason=f"审核服务不可用：{exc}",
@@ -6042,12 +7698,37 @@ class SubmissionManager:
             await self._notify(user_id, "审核服务暂时不可用，本次未发布，请稍后重新发送投稿。")
             return None
         logger.info(
-            "[3/4] 审核完成：user_id=%s approved=%s risk_level=%s 耗时=%.2fs",
+            "[3/4] 审核完成：user_id=%s approved=%s risk_level=%s 类别=%s 隐私标记=%s 耗时=%.2fs",
             user_id,
             moderation.approved,
             moderation.risk_level,
+            moderation.category,
+            moderation.privacy_flag,
             time.perf_counter() - moderation_started,
         )
+
+        # 模型判出来是心理危机（关键词没命中、但模型看出来了）：走同一条关怀路径，
+        # 同样不发布、不把它当违规处理。
+        if str(moderation.category or "").strip().lower() == "crisis":
+            crisis_id = await self.database.insert_submission(
+                user_id=user_id,
+                content=text,
+                images=[str(screenshot), *originals],
+                status="crisis",
+                risk_level=moderation.risk_level,
+                reason=f"审核模型判定疑似心理危机：{moderation.reason}",
+                display_code=submission_code,
+                display_time=display_time,
+            )
+            await self._handle_crisis_submission(
+                session,
+                user_id,
+                text,
+                source=f"审核模型：{moderation.reason}",
+                existing_id=crisis_id,
+                code=submission_code,
+            )
+            return {"status": "crisis", "category": "crisis"}
 
         submission_id = await self.database.insert_submission(
             user_id=user_id,
@@ -6063,6 +7744,7 @@ class SubmissionManager:
             audit_row,
             f"系统审核：{'通过' if moderation.approved else '不通过'}"
             f"｜风险等级：{moderation.risk_level}｜类别：{moderation.category}"
+            f"｜隐私标记：{moderation.privacy_flag}"
             f"｜原因：{moderation.reason}｜投稿记录 #{submission_id}",
         )
 
@@ -6070,9 +7752,17 @@ class SubmissionManager:
             await self.database.update_submission(
                 submission_id, status="rejected", risk_level=moderation.risk_level, reason=moderation.reason
             )
-            await self._notify(user_id, f"投稿未通过审核：{moderation.reason}")
-            # 多次被拒 → 限期封禁（"换隐晦说法反复重发"就靠这里兜住）
-            await self._maybe_auto_ban(user_id, moderation.reason)
+            # 给用户的文案是「人话 + 怎么改」，不是模型那句写给审核员看的理由：
+            # 模型原话照旧记在数据库与审核日志里，管理员随时能查。
+            notice = format_rejection_notice(
+                moderation, self.settings, submission_code=submission_code
+            )
+            await self._notify(user_id, notice)
+            # 多次被拒 → 限期封禁（"换隐晦说法反复重发"就靠这里兜住）；
+            # 隐私类误伤与心理危机**不计入**违规次数，见 _maybe_auto_ban。
+            await self._maybe_auto_ban(
+                user_id, moderation.reason, category=moderation.category
+            )
             return {"status": "rejected", "reason": moderation.reason, "id": submission_id}
 
         # 4) 发布：截图第一张，原图依次跟在后面；超出上限的部分截断并告知用户
@@ -6113,6 +7803,8 @@ class SubmissionManager:
             reason=moderation.reason,
             # tid 存下来是为了日后能删 —— 没有它就没法定位空间里的那条说说
             qzone_tid=str(result.get("tid") or "").strip() or None,
+            # 真正发布成功的时刻：撤回的「24 小时内」按它算，不按 created_at
+            published_at=_utc_now().isoformat(timespec="seconds"),
         )
         self._audit_submission(
             audit_row,
@@ -6121,6 +7813,12 @@ class SubmissionManager:
             + (f"｜存档目录：{archive_folder.name}" if archive_folder else "｜（存档失败，见日志）"),
         )
         reply = "投稿已发布"
+        # 放行但涉及个人信息的，补一句「怎么发更稳妥」——不打断发布，只给建议。
+        privacy_flag = str(moderation.privacy_flag or "none").strip().lower()
+        if privacy_flag == "self":
+            reply += "\n\n" + _PRIVACY_SELF_HINT
+        elif privacy_flag == "other_soft":
+            reply += "\n\n" + _PRIVACY_SOFT_HINT
         if truncated:
             reply += f"（本篇图片较多，已保留前 {self.settings.max_publish_images} 张，其余 {truncated} 张未发布）"
         delivered = await self._notify(user_id, reply)
@@ -6217,16 +7915,48 @@ class SubmissionManager:
         return "\n".join(parts)
 
     async def _notify(self, user_id: int, message: str) -> bool:
-        """回复用户（失败仅记录日志，不向上抛出，避免影响主流程状态落库）。"""
-        delivered = await self.connections.send_private_msg(user_id, message)
+        """回复用户（失败仅记录日志，不向上抛出，避免影响主流程状态落库）。
+
+        如果当前正处在「管理群里发的命令」上下文里（见 _REPLY_CONTEXT），
+        回复就发回那个群并 @ 当事人 —— 否则管理员在群里敲完命令，结果跑到私聊里去了。
+        """
+        context = _REPLY_CONTEXT.get()
+        if context is not None and context[0] == "group":
+            delivered = await self.connections.send_group_msg(
+                context[1], message, at_user_id=int(user_id)
+            )
+        else:
+            delivered = await self.connections.send_private_msg(user_id, message)
         if not delivered:
             logger.warning("回复未送达：user_id=%s message=%s", user_id, message)
         return delivered
 
     async def shutdown(self) -> None:
-        """取消全部定时器（进程退出时调用）；不影响正在执行的发布任务。"""
+        """进程退出前的收尾：等正在渲染/发布的投稿跑完，再取消剩下的定时器。
+
+        为什么不能再「直接取消所有定时器」：正在渲染的那篇已经写好存档、也已经
+        拿到 tid，唯独「发布」这一步还没走 —— 进程一退，就成了「存档里有、空间里没有」，
+        管理员还得手工补发。所以这里给它一个窗口（SHUTDOWN_TIMEOUT_SECONDS）跑完；
+        超时的才强制取消，避免重启被长任务永远卡住。
+        """
+        # 还在等空闲超时、什么都没做的会话：直接取消，不必等。
         for session in list(self.sessions.values()):
             self._cancel_timer(session)
+
+        busy = [task for task in self._tasks if not task.done()]
+        if not busy:
+            return
+        timeout = max(0.0, float(self.settings.shutdown_timeout_seconds))
+        logger.info("退出前等待 %d 个进行中的投稿任务收尾（最多 %.0f 秒）…", len(busy), timeout)
+        done, pending = await asyncio.wait(busy, timeout=timeout)
+        if done:
+            logger.info("退出前有 %d 个投稿任务已正常结束", len(done))
+        if pending:
+            logger.warning("退出前有 %d 个投稿任务超时未完成，强制取消", len(pending))
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        self._tasks.clear()
 
 
 def _guess_suffix(url: str) -> str:
@@ -6417,27 +8147,57 @@ async def handle_friend_request(event: dict[str, Any], connection: OneBotConnect
     if not approved:
         logger.warning(
             "好友请求未通过过滤（%s）：user_id=%s 验证消息=%r；"
-            "如需无条件通过请设 FRIEND_REQUIRE_KEYWORD=false",
+            "如需无条件通过请设 FRIEND_REQUIRE_KEYWORD=false"
+            "（QQ 侧若设成「需要回答问题」，这里收到的 comment 是对方填的答案，"
+            "不一定是「投稿/校园墙」，此时只能关掉关键词门槛）",
             reason,
             user_id,
             comment[:50],
         )
         return False
 
-    try:
-        await connection.send_action(
-            "set_friend_add_request",
-            {"flag": flag, "approve": True},
-        )
-    except Exception:
-        # 这里必须显式记日志：动作发不出去时，调用方此前会静默失败、请求一直挂在那里
-        logger.exception("同意好友请求失败（动作未能发出）：user_id=%s", user_id)
-        return False
-    logger.info("已自动同意好友请求：user_id=%s", user_id)
-    if settings.friend_welcome_enabled and user_id > 0:
-        # send_friend_welcome 自己吞异常：说明发不出去不能影响「已同意好友」这个结果
-        await send_friend_welcome(connection, user_id, settings)
-    return True
+    # 用 call_api 而不是 send_action：后者发完就不管了，适配器拒绝（比如动作档案
+    # 里没开 requests，或者 QQ 侧的验证已经失效）时我们完全看不到，表现就是
+    # 「对方那边显示已添加，我这边还得手动同意」。
+    last_error = ""
+    for attempt in (1, 2):
+        try:
+            response = await connection.call_api(
+                "set_friend_add_request",
+                {"flag": flag, "approve": True},
+                timeout=settings.friend_action_timeout,
+            )
+        except asyncio.TimeoutError:
+            last_error = "适配器没有在超时时间内回应"
+        except Exception as exc:
+            last_error = f"{exc.__class__.__name__}: {exc}"
+        else:
+            status = str(response.get("status") or "").lower()
+            retcode = response.get("retcode")
+            if status == "ok" and retcode in (0, "0", None):
+                logger.info("已自动同意好友请求：user_id=%s（第 %d 次）", user_id, attempt)
+                if settings.friend_welcome_enabled and user_id > 0:
+                    # send_friend_welcome 自己吞异常：说明发不出去不能影响「已同意好友」这个结果
+                    await send_friend_welcome(connection, user_id, settings)
+                return True
+            last_error = (
+                f"status={status or '?'} retcode={retcode} "
+                f"message={response.get('message') or response.get('wording') or ''}"
+            )
+        if attempt == 1:
+            logger.warning(
+                "同意好友请求失败，1 秒后重试：user_id=%s 原因=%s", user_id, last_error
+            )
+            await asyncio.sleep(1.0)
+
+    logger.error(
+        "自动同意好友请求失败：user_id=%s 原因=%s。"
+        "常见原因：①适配器的动作档案里没有开启 requests（缺少 set_friend_add_request）；"
+        "②QQ 侧好友验证方式改过、请求已失效；③机器人不是该账号的唯一登录端",
+        user_id,
+        last_error,
+    )
+    return False
 
 
 # NapCat 掉线巡检间隔（秒）。重启服务器后 NapCat 若卡在扫码登录或没启动，
@@ -6501,6 +8261,9 @@ async def handle_event(
         message_type = event.get("message_type")
         if message_type == "private":
             await manager.handle_private_message(event)
+        elif message_type == "group":
+            # 群里只认「管理群 + @机器人 的管理命令」，别的群一言不发
+            await manager.handle_group_message(event)
         else:
             logger.debug("忽略非私聊消息：message_type=%s", message_type)
         return
@@ -6661,6 +8424,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "投稿节奏：最后一条消息后静默 %.0f 秒开始渲染，渲染完即发布（不再攒稿/定时放送）",
             active_settings.idle_timeout_seconds,
         )
+        # 并发上限是内存保护的关键参数（尤其 4GB 小机器），必须在启动日志里可见，
+        # 否则调错了（比如 .env 写成 MAX_CONCURRENT_SUBMISSIONS=20）根本发现不了。
+        logger.info(
+            "同时处理投稿上限：%d 篇（超出排队，排队超过 %.0f 秒会提示用户；"
+            "内存紧张就调小 MAX_CONCURRENT_SUBMISSIONS）",
+            max(1, int(active_settings.max_concurrent_submissions)),
+            max(0.0, float(active_settings.queue_notice_seconds)),
+        )
         logger.info(
             "投稿存档：%s（每份投稿一个 `<编号>_<投稿人QQ>` 子目录）　审核操作日志：%s",
             active_settings.archive_dir or str(Path(active_settings.data_dir) / "archive"),
@@ -6676,11 +8447,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             active_settings.max_image_pixels / 10000,
         )
         logger.info(
-            "等待 NapCat 反向 WS 连接：路径 %s（NapCat 侧填 ws://<本机IP>:%s%s）",
+            "等待 OneBot 适配器反向 WS 连接：路径 %s（SnowCat / NapCat 侧填 ws://<本机IP>:%s%s）",
             active_settings.ws_path,
             active_settings.port,
             active_settings.ws_path,
         )
+        # 每日自动备份：备份 SQLite 不会暂停收发（用 sqlite 的在线备份接口），
+        # 磁盘开销也小；对校园墙这种「数据丢了就全没了」的小项目，这一条最值钱。
+        backup_task: asyncio.Task[Any] | None = None
+        if active_settings.backup_enabled:
+            logger.info(
+                "每日备份：每天 %02d:00（%s）备份一次到 %s，保留最近 %d 份",
+                min(23, max(0, int(active_settings.backup_hour))),
+                active_settings.display_timezone,
+                backup_directory(active_settings),
+                int(active_settings.backup_keep),
+            )
+            backup_task = asyncio.create_task(
+                daily_backup_loop(database, active_settings), name="daily-backup"
+            )
+        else:
+            logger.warning("每日备份已关闭（BACKUP_ENABLED=false）—— 请自行确保数据库有备份")
+
         connection_watcher = asyncio.create_task(watch_napcat_connection(connections))
         # 说明：原来这里还会启动「定时放送调度器」（manager.start_dispatch），
         # 该功能已整体删除 —— 现在每个会话的空闲定时器到点后直接渲染并发布。
@@ -6690,6 +8478,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             connection_watcher.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await connection_watcher
+            if backup_task is not None:
+                backup_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await backup_task
+            # 先等正在处理的投稿收尾（带超时），再关数据库 —— 顺序反了会写不进去
             await manager.shutdown()
             await http_client.aclose()
             await database.close()
@@ -6708,10 +8501,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.websocket(active_settings.ws_path)
     async def onebot_v11_ws(websocket: WebSocket) -> None:
-        """NapCat 反向 WebSocket 入口：/onebot/v11/ws。"""
+        """OneBot v11 反向 WebSocket 入口：/onebot/v11/ws（NapCat / SnowCat 共用）。"""
         await websocket.accept()
         ctx: AppContext = app.state.ctx
         connection = ctx.connections.register(websocket)
+        # 握手后顺口问一句「你是哪个适配器、什么版本」，只写日志、不影响收发。
+        # 必须先起接收循环再问：动作响应是同一条 WS 上的带 echo 报文，
+        # 没人读就永远等不到（call_api 有自己的超时，最多三秒）。
+        adapter_probe = asyncio.create_task(connection.probe_adapter())
+        adapter_probe.add_done_callback(_report_task_exception)
         try:
             while True:
                 raw = await websocket.receive_text()
@@ -6730,7 +8528,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
                 task.add_done_callback(_report_task_exception)
         except WebSocketDisconnect:
-            logger.info("NapCat 反向 WS 断开")
+            logger.info("OneBot 适配器反向 WS 断开")
         except Exception:
             logger.exception("WebSocket 处理异常，连接即将关闭")
         finally:
@@ -6746,4 +8544,14 @@ if __name__ == "__main__":  # pragma: no cover - 本地调试入口
     import uvicorn
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    uvicorn.run(app, host=SETTINGS.host, port=SETTINGS.port)
+    # 保活参数来自 Settings（0 或负数 = 关掉 uvicorn 的 ping 检测）。
+    # 之所以不是用默认的 20/20：适配器忙起来容易错过 pong，连接会被误判死。
+    ping_interval = SETTINGS.ws_ping_interval if SETTINGS.ws_ping_interval > 0 else None
+    ping_timeout = SETTINGS.ws_ping_timeout if SETTINGS.ws_ping_timeout > 0 else None
+    uvicorn.run(
+        app,
+        host=SETTINGS.host,
+        port=SETTINGS.port,
+        ws_ping_interval=ping_interval,
+        ws_ping_timeout=ping_timeout,
+    )

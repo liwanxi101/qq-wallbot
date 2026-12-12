@@ -1,0 +1,45 @@
+# 运行时产生的数据，一律不进仓库
+data/
+backup/
+*.db
+*.db-journal
+*.db-wal
+*.sqlite
+archive/
+
+# 配置里有 API Key
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+
+# 素材原图与生成产物（体积大，且可能是校内照片）
+tests/assets/
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.gif
+
+# 适配器与第三方包一律不放进仓库
+neronet-build/
+*.zip
+*.deb
+*.tar.gz
+*.tgz
